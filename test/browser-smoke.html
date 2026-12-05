@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Internal XLSX browser smoke check</title>
+    <script type="importmap">
+      {
+        "imports": {
+          "@zip.js/zip.js": "/node_modules/@zip.js/zip.js/index.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <h1>Browser XLSX smoke check</h1>
+    <pre id="result">Running…</pre>
+    <script type="module">
+      import { Workbook, XlsxReader, assertSafeXlsx } from '/dist/index.js';
+
+      const output = document.querySelector('#result');
+      try {
+        const source = new Workbook();
+        const sheet = source.addWorksheet('Browser Check');
+        sheet.columns = [{ header: 'Label', key: 'label' }, { header: 'Value', key: 'value' }];
+        sheet.getRow(1).font = { bold: true };
+        sheet.addRow({ label: 'Browser generated', value: 42 });
+
+        const buffer = await source.xlsx.writeBuffer();
+        await assertSafeXlsx(buffer);
+        const loaded = await new XlsxReader().readBuffer(buffer);
+        const loadedSheet = loaded.getWorksheet('Browser Check');
+        if (loadedSheet.getCell(2, 1).value !== 'Browser generated') throw new Error('Text value did not round-trip.');
+        if (loadedSheet.getCell(2, 2).value !== 42) throw new Error('Numeric value did not round-trip.');
+        if (loadedSheet.getCell(1, 1).font.bold !== true) throw new Error('Cell formatting did not round-trip.');
+
+        output.textContent = `PASS — browser write, archive preflight, read, and round-trip verified (${buffer.byteLength} bytes).`;
+        document.documentElement.dataset.result = 'pass';
+      } catch (error) {
+        output.textContent = `FAIL — ${error instanceof Error ? error.stack ?? error.message : String(error)}`;
+        document.documentElement.dataset.result = 'fail';
+      }
+    </script>
+  </body>
+</html>

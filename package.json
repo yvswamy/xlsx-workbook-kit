@@ -1,0 +1,30 @@
+{
+  "name": "xlsx-workbook-kit",
+  "version": "0.1.0",
+  "private": false,
+  "license": "MIT",
+  "description": "Reusable XLSX support for browser and Node.js environments",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "README.md", "LICENSE"],
+  "scripts": {
+    "build": "tsc --project tsconfig.json",
+    "typecheck": "tsc --project tsconfig.json --noEmit && tsc --ignoreConfig --noEmit --strict --target ES2022 --module NodeNext --moduleResolution NodeNext type-tests/consumer-types.ts",
+    "test": "npm run build && node --test"
+  },
+  "dependencies": {
+    "@zip.js/zip.js": "2.7.0"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}

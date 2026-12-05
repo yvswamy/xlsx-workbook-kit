@@ -1,0 +1,12 @@
+export { XlsxPackageError, InvalidWorkbookError, ResourceLimitError, UnsupportedFeatureError, ValidationError } from './errors.js';
+export { Cell, assertValidCellCoordinate, cellValueToText, columnNumberToLetters } from './model/cell.js';
+export { Column } from './model/column.js';
+export { Row } from './model/row.js';
+export { Workbook } from './model/workbook.js';
+export { Worksheet } from './model/worksheet.js';
+export { XlsxWriter } from './io/xlsx-writer.js';
+export { XlsxReader } from './io/xlsx-reader.js';
+export { assertInputSize, DEFAULT_ARCHIVE_LIMITS, validateArchiveEntries, validateArchiveEntryName } from './security/archive-policy.js';
+export type { ArchiveEntryMetadata, ArchiveLimits } from './security/archive-policy.js';
+export { assertSafeXlsx } from './security/xlsx-archive-guard.js';
+export type * from './types.js';
