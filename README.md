@@ -394,7 +394,7 @@ The package entry point can be bundled for browser use. Browser compatibility de
 | File formats | XLSX buffer writing and bounded XLSX reading | XLS, CSV, streaming reader/writer, JSON serialization |
 | XLSX input structures | The workbook structures represented by the model | Defined names, external workbook references, 1904 date system, merged cells, tables, conditional formatting, drawings, and unsupported extension parts |
 
-When the reader encounters an unsupported structure, it reports a typed `UnsupportedFeatureError` rather than claiming to preserve that feature. If your files depend on unsupported features, retain a parser/writer that supports them until this package adds and validates those capabilities.
+When the reader encounters an unsupported structure, it reports a typed `UnsupportedFeatureError` rather than claiming to preserve that feature. If your files depend on unsupported features, use a parser or writer that supports those features.
 
 ## Development commands
 
