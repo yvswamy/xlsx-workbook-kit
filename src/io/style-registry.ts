@@ -30,6 +30,19 @@ export class StyleRegistry {
   private readonly borderIds = new Map<string, number>([['{}', 0]]);
   private readonly customFormats: string[] = [];
   private readonly numFmtIds = new Map<string, number>();
+  private readonly differentialStyles: Array<Pick<CellStyle, 'font' | 'fill' | 'border'>> = [];
+  private readonly differentialStyleIds = new Map<string, number>();
+
+  registerDifferential(style: Pick<CellStyle, 'font' | 'fill' | 'border'>): number {
+    const normalized = structuredClone(style);
+    const key = JSON.stringify(normalized);
+    const existing = this.differentialStyleIds.get(key);
+    if (existing !== undefined) return existing;
+    const id = this.differentialStyles.length;
+    this.differentialStyles.push(normalized);
+    this.differentialStyleIds.set(key, id);
+    return id;
+  }
 
   register(style: CellStyle | undefined): number {
     const normalized = normalizeStyle(style);
@@ -61,7 +74,8 @@ export class StyleRegistry {
         : fillXml(fill!)).join('');
     const borders = this.borders.map(borderXml).join('');
     const cellXfs = this.styleRecords.map(record => styleXml(record)).join('');
-    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${numFmts}<fonts count="${this.fonts.length}">${fonts}</fonts><fills count="${this.fills.length}">${fills}</fills><borders count="${this.borders.length}">${borders}</borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${this.styleRecords.length}">${cellXfs}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
+    const dxfs = this.differentialStyles.map(style => `<dxf>${style.font ? fontXml(style.font) : ''}${style.fill ? fillXml(style.fill) : ''}${style.border ? borderXml(style.border) : ''}</dxf>`).join('');
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${numFmts}<fonts count="${this.fonts.length}">${fonts}</fonts><fills count="${this.fills.length}">${fills}</fills><borders count="${this.borders.length}">${borders}</borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${this.styleRecords.length}">${cellXfs}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles><dxfs count="${this.differentialStyles.length}">${dxfs}</dxfs></styleSheet>`;
   }
 
   private registerFont(font: CellStyle['font']): number {

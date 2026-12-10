@@ -23,6 +23,22 @@ export class Workbook {
     return this.worksheetList.find(worksheet => worksheet.name.toLocaleLowerCase() === idOrName.toLocaleLowerCase());
   }
 
+  nextTableId(): number {
+    let max = 0;
+    for (const worksheet of this.worksheetList) {
+      for (const table of worksheet.tables) max = Math.max(max, table.id);
+    }
+    return max + 1;
+  }
+
+  nextImageId(): number {
+    let max = 0;
+    for (const worksheet of this.worksheetList) {
+      for (const image of worksheet.images) max = Math.max(max, image.id);
+    }
+    return max + 1;
+  }
+
   replaceWith(source: Workbook): void {
     this.worksheetList.length = 0;
     source.worksheets.forEach((worksheet, index) => {

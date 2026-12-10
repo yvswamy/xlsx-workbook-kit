@@ -1,12 +1,15 @@
 import { Uint8ArrayReader, ZipReader } from '@zip.js/zip.js';
-import type { Entry, FileEntry } from '@zip.js/zip.js';
+import type { Entry } from '@zip.js/zip.js';
 import { InvalidWorkbookError, ResourceLimitError, UnsupportedFeatureError } from '../errors.js';
 import type { ArchiveLimits } from '../security/archive-policy.js';
 import { assertInputSize, DEFAULT_ARCHIVE_LIMITS, validateArchiveEntryName } from '../security/archive-policy.js';
 import { assertSafeXlsxEntries } from '../security/xlsx-archive-guard.js';
-import type { CellStyle, CellValue, DataValidation, DataValidationOperator, FormulaValue, FreezePanes, RichTextValue, WorksheetProtectionOptions } from '../types.js';
+import type { CellStyle, CellValue, ConditionalFormattingOperator, DataValidation, DataValidationOperator, FormulaValue, FreezePanes, ImageExtension, RichTextValue, WorksheetProtectionOptions } from '../types.js';
 import { Workbook } from '../model/workbook.js';
+import { columnNumberToLetters } from '../model/cell.js';
 import { child, descendants, localNameOf, parseSafeXml, textContent, type XmlNode } from './safe-xml.js';
+
+type FileEntry = Entry & { directory: false; getData: NonNullable<Entry['getData']> };
 
 interface Relationship {
   id: string;
@@ -18,6 +21,7 @@ interface Relationship {
 interface StyleTable {
   styles: CellStyle[];
   dateStyles: boolean[];
+  differentialStyles: Array<Pick<CellStyle, 'font' | 'fill' | 'border'>>;
 }
 
 interface SheetLoadContext {
@@ -26,6 +30,8 @@ interface SheetLoadContext {
   styleTable: StyleTable;
   files: Map<string, FileEntry>;
   cellCount: number;
+  workbookTableIds: Set<number>;
+  imageBytes: number;
 }
 
 const BUILTIN_FORMATS = new Map<number, string>([
@@ -47,7 +53,7 @@ export class XlsxReader {
         if (entries.length >= limits.maxEntries) throw new ResourceLimitError(`Archive has more than ${limits.maxEntries} entries.`);
         entries.push(entry);
       }
-      const files = entries.filter((entry): entry is FileEntry => !entry.directory);
+      const files = entries.filter((entry): entry is FileEntry => !entry.directory && typeof entry.getData === 'function');
       assertSafeXlsxEntries(entries, limits);
       const fileMap = new Map(files.map(file => [file.filename, file]));
 
@@ -77,9 +83,9 @@ export class XlsxReader {
       const stylesXml = fileMap.has('xl/styles.xml')
         ? await readXml(fileMap, 'xl/styles.xml', limits.maxEntryUncompressedBytes)
         : undefined;
-      const styleTable = stylesXml ? parseStyleTable(stylesXml) : { styles: [{}], dateStyles: [false] };
+      const styleTable = stylesXml ? parseStyleTable(stylesXml) : { styles: [{}], dateStyles: [false], differentialStyles: [] };
       const workbook = new Workbook();
-      const context: SheetLoadContext = { limits, sharedStrings, styleTable, files: fileMap, cellCount: 0 };
+      const context: SheetLoadContext = { limits, sharedStrings, styleTable, files: fileMap, cellCount: 0, workbookTableIds: new Set(), imageBytes: 0 };
 
       for (const sheetNode of sheetElements) {
         const name = sheetNode.attributes.name;
@@ -126,7 +132,7 @@ function parseRelationships(root: XmlNode): Map<string, Relationship> {
 
 async function loadWorksheet(root: XmlNode, sheetPath: string, worksheet: ReturnType<Workbook['addWorksheet']>, context: SheetLoadContext): Promise<void> {
   if (localNameOf(root.name) !== 'worksheet') throw new InvalidWorkbookError(`Worksheet XML is invalid: ${sheetPath}.`);
-  const unsupported = new Set(['mergeCells', 'conditionalFormatting', 'tableParts', 'drawing', 'legacyDrawing', 'oleObjects', 'controls', 'pivotTableParts', 'extLst']);
+  const unsupported = new Set(['oleObjects', 'controls', 'pivotTableParts', 'extLst']);
   const unsupportedNode = root.children.find(node => unsupported.has(localNameOf(node.name)));
   if (unsupportedNode) throw new UnsupportedFeatureError(`Worksheet feature ${localNameOf(unsupportedNode.name)} is not supported yet.`);
   const sheetFormat = child(root, 'sheetFormatPr');
@@ -203,6 +209,19 @@ async function loadWorksheet(root: XmlNode, sheetPath: string, worksheet: Return
 
   const autoFilter = child(root, 'autoFilter')?.attributes.ref;
   if (autoFilter) worksheet.autoFilter = parseAutoFilter(autoFilter);
+  for (const mergeNode of child(root, 'mergeCells')?.children ?? []) {
+    if (localNameOf(mergeNode.name) !== 'mergeCell') continue;
+    const reference = mergeNode.attributes.ref;
+    if (!reference) throw new InvalidWorkbookError('A merged cell is missing its range.');
+    try {
+      worksheet.mergeCells(reference.replace(/\$/g, ''));
+    } catch (error) {
+      throw new InvalidWorkbookError(`A merged cell range is invalid: ${reference}.`, { cause: error });
+    }
+  }
+  for (const formattingNode of root.children.filter(node => localNameOf(node.name) === 'conditionalFormatting')) {
+    parseConditionalFormatting(formattingNode, worksheet, context.styleTable);
+  }
   const protectionNode = child(root, 'sheetProtection');
   if (protectionNode) worksheet.protection = parseWorksheetProtection(protectionNode);
   for (const validationNode of child(root, 'dataValidations')?.children ?? []) {
@@ -246,6 +265,186 @@ async function loadWorksheet(root: XmlNode, sheetPath: string, worksheet: Return
       ? { type: 'list', ...common }
       : { type, operator: operator as DataValidationOperator, ...common };
     worksheet.dataValidations.push({ address, validation });
+  }
+
+  for (const tablePart of child(root, 'tableParts')?.children ?? []) {
+    if (localNameOf(tablePart.name) !== 'tablePart') continue;
+    const relationshipId = tablePart.attributes['r:id'];
+    const relationship = relationshipId ? sheetRelationships.get(relationshipId) : undefined;
+    if (!relationship || relationship.targetMode === 'External' || !relationship.type.endsWith('/table')) {
+      throw new InvalidWorkbookError(`Worksheet table relationship is invalid: ${relationshipId ?? '(missing)'}.`);
+    }
+    const tablePath = resolveRelationshipTarget(sheetPath, relationship.target);
+    const tableXml = await readXml(context.files, tablePath, context.limits.maxEntryUncompressedBytes);
+    if (localNameOf(tableXml.name) !== 'table') throw new InvalidWorkbookError(`Table part is invalid: ${tablePath}.`);
+    const id = parseIntegerAttribute(tableXml, 'id', 1, Number.MAX_SAFE_INTEGER);
+    const name = tableXml.attributes.displayName ?? tableXml.attributes.name;
+    const ref = tableXml.attributes.ref;
+    const columnsNode = child(tableXml, 'tableColumns');
+    if ((tableXml.attributes.headerRowCount !== undefined && tableXml.attributes.headerRowCount !== '1') || Number(tableXml.attributes.totalsRowCount ?? '0') > 0) {
+      throw new UnsupportedFeatureError(`Table ${name ?? id} uses a non-standard header or totals row.`);
+    }
+    if (child(tableXml, 'sortState') || child(tableXml, 'extLst') || (child(tableXml, 'autoFilter')?.children.length ?? 0) > 0) {
+      throw new UnsupportedFeatureError(`Table ${name ?? id} contains sorting, filter criteria, or extensions that are not supported.`);
+    }
+    const tableColumnNodes = columnsNode?.children.filter(node => localNameOf(node.name) === 'tableColumn') ?? [];
+    if (tableColumnNodes.some(node => node.attributes.totalsRowFunction || node.attributes.totalsRowLabel || child(node, 'calculatedColumnFormula') || child(node, 'totalsRowFormula'))) {
+      throw new UnsupportedFeatureError(`Table ${name ?? id} contains totals or calculated-column definitions that are not supported.`);
+    }
+    const columns = tableColumnNodes.map(node => node.attributes.name ?? '');
+    if (!name || !ref || columns.length === 0) throw new InvalidWorkbookError(`Table part is missing required metadata: ${tablePath}.`);
+    if (columnsNode?.attributes.count !== undefined && Number(columnsNode.attributes.count) !== columns.length) {
+      throw new InvalidWorkbookError(`Table column count ${columnsNode.attributes.count} does not match ${columns.length} definitions: ${tablePath}.`);
+    }
+    const styleNode = child(tableXml, 'tableStyleInfo');
+    const styleName = styleNode?.attributes.name;
+    if (styleName && !/^TableStyle(?:Light(?:[1-9]|1\d|2[01])|Medium(?:[1-9]|1\d|2[0-8])|Dark(?:[1-9]|1[01]))$/.test(styleName)) {
+      throw new UnsupportedFeatureError(`Custom table style is not supported: ${styleName}.`);
+    }
+    const style = styleNode ? {
+      ...(styleName ? { name: styleName } : {}),
+      ...(styleNode.attributes.showFirstColumn !== undefined ? { showFirstColumn: parseBoolean(styleNode.attributes.showFirstColumn, 'showFirstColumn') } : {}),
+      ...(styleNode.attributes.showLastColumn !== undefined ? { showLastColumn: parseBoolean(styleNode.attributes.showLastColumn, 'showLastColumn') } : {}),
+      ...(styleNode.attributes.showRowStripes !== undefined ? { showRowStripes: parseBoolean(styleNode.attributes.showRowStripes, 'showRowStripes') } : {}),
+      ...(styleNode.attributes.showColumnStripes !== undefined ? { showColumnStripes: parseBoolean(styleNode.attributes.showColumnStripes, 'showColumnStripes') } : {}),
+    } : undefined;
+    let table: ReturnType<typeof worksheet.addTable>;
+    try {
+      table = worksheet.addTable({ name, ref, columns, ...(style ? { style } : {}) });
+    } catch (error) {
+      throw new InvalidWorkbookError(`Table definition is invalid: ${name}.`, { cause: error });
+    }
+    if (context.workbookTableIds.has(id)) throw new InvalidWorkbookError(`Duplicate table ID in workbook: ${id}.`);
+    context.workbookTableIds.add(id);
+    table.id = id;
+  }
+  const drawingNode = child(root, 'drawing');
+  if (drawingNode) {
+    const relationshipId = drawingNode.attributes['r:id'];
+    const relationship = relationshipId ? sheetRelationships.get(relationshipId) : undefined;
+    if (!relationship || relationship.targetMode === 'External' || !relationship.type.endsWith('/drawing')) {
+      throw new InvalidWorkbookError(`Worksheet drawing relationship is invalid: ${relationshipId ?? '(missing)'}.`);
+    }
+    const drawingPath = resolveRelationshipTarget(sheetPath, relationship.target);
+    const drawingXml = await readXml(context.files, drawingPath, context.limits.maxEntryUncompressedBytes);
+    if (localNameOf(drawingXml.name) !== 'wsDr') throw new InvalidWorkbookError(`Drawing part is invalid: ${drawingPath}.`);
+    const drawingRelationships = await readOptionalRelationships(context.files, relationshipPartPath(drawingPath), context.limits.maxEntryUncompressedBytes);
+    for (const anchor of drawingXml.children) {
+      if (localNameOf(anchor.name) !== 'twoCellAnchor') throw new UnsupportedFeatureError('Only two-cell anchored images are supported.');
+      const picture = child(anchor, 'pic');
+      if (!picture) throw new UnsupportedFeatureError('Drawings may contain images only; shapes and charts are not supported.');
+      const from = child(anchor, 'from');
+      const to = child(anchor, 'to');
+      if (!from || !to) throw new InvalidWorkbookError('An image anchor is missing its start or end position.');
+      const fromColumn = parseAnchorCoordinate(from, 'col', 0, 16_383);
+      const fromRow = parseAnchorCoordinate(from, 'row', 0, 1_048_575);
+      const toColumn = parseAnchorCoordinate(to, 'col', 0, 16_384);
+      const toRow = parseAnchorCoordinate(to, 'row', 0, 1_048_576);
+      if (toColumn < fromColumn || toRow < fromRow) throw new InvalidWorkbookError('An image anchor ends before it starts.');
+      const range = `${columnNumberToLetters(fromColumn + 1)}${fromRow + 1}:${columnNumberToLetters(Math.max(toColumn, fromColumn + 1))}${Math.max(toRow, fromRow + 1)}`;
+      const blipFill = child(picture, 'blipFill');
+      const blip = blipFill ? child(blipFill, 'blip') : undefined;
+      const imageRelationshipId = blip?.attributes['r:embed'];
+      const imageRelationship = imageRelationshipId ? drawingRelationships.get(imageRelationshipId) : undefined;
+      if (!imageRelationship || imageRelationship.targetMode === 'External' || !imageRelationship.type.endsWith('/image')) {
+        throw new InvalidWorkbookError(`Drawing image relationship is invalid: ${imageRelationshipId ?? '(missing)'}.`);
+      }
+      const imagePath = resolveRelationshipTarget(drawingPath, imageRelationship.target);
+      const extensionFromPath = /\.([^.\/]+)$/.exec(imagePath)?.[1]?.toLowerCase();
+      const extension: ImageExtension = extensionFromPath === 'png' ? 'png' : extensionFromPath === 'jpeg' || extensionFromPath === 'jpg' ? 'jpeg' : (() => { throw new UnsupportedFeatureError(`Image format is not supported: ${extensionFromPath ?? '(unknown)'}.`); })();
+      const imageEntry = context.files.get(imagePath);
+      if (!imageEntry) throw new InvalidWorkbookError(`Drawing image is missing: ${imagePath}.`);
+      if (imageEntry.uncompressedSize > 25 * 1024 * 1024) throw new ResourceLimitError(`Image exceeds the 25 MiB image limit: ${imagePath}.`);
+      context.imageBytes += imageEntry.uncompressedSize;
+      if (context.imageBytes > 50 * 1024 * 1024) throw new ResourceLimitError('Images in the workbook exceed the 50 MiB total image limit.');
+      const data = await readEntryBytes(imageEntry, 25 * 1024 * 1024);
+      try {
+        worksheet.addImage({ data, extension, range });
+      } catch (error) {
+        throw new InvalidWorkbookError(`Image data or anchor is invalid: ${imagePath}.`, { cause: error });
+      }
+    }
+  }
+  const commentsRelationships = [...sheetRelationships.values()].filter(item => item.type.endsWith('/comments'));
+  if (commentsRelationships.length > 1) throw new UnsupportedFeatureError('Multiple comments parts on one worksheet are not supported.');
+  const legacyDrawing = child(root, 'legacyDrawing');
+  if (legacyDrawing) {
+    const legacyId = legacyDrawing.attributes['r:id'];
+    const legacyRelationship = legacyId ? sheetRelationships.get(legacyId) : undefined;
+    if (!legacyRelationship || legacyRelationship.targetMode === 'External' || !legacyRelationship.type.endsWith('/vmlDrawing')) {
+      throw new UnsupportedFeatureError('Only VML legacy drawings used for traditional cell notes are supported.');
+    }
+    if (commentsRelationships.length === 0) throw new UnsupportedFeatureError('VML drawings without traditional cell notes are not supported.');
+  }
+  if (commentsRelationships.length === 1) {
+    const commentsRelationship = commentsRelationships[0]!;
+    if (commentsRelationship.targetMode === 'External') throw new InvalidWorkbookError('Comments relationships cannot be external.');
+    const commentsPath = resolveRelationshipTarget(sheetPath, commentsRelationship.target);
+    const commentsXml = await readXml(context.files, commentsPath, context.limits.maxEntryUncompressedBytes);
+    if (localNameOf(commentsXml.name) !== 'comments') throw new InvalidWorkbookError(`Comments part is invalid: ${commentsPath}.`);
+    const authors = child(commentsXml, 'authors')?.children.filter(item => localNameOf(item.name) === 'author').map(textContent) ?? [];
+    const commentNodes = child(commentsXml, 'commentList')?.children.filter(item => localNameOf(item.name) === 'comment') ?? [];
+    const seenCommentCells = new Set<string>();
+    for (const comment of commentNodes) {
+      const reference = comment.attributes.ref;
+      if (!reference) throw new InvalidWorkbookError('A comment is missing its cell reference.');
+      const { row, column } = parseCellAddress(reference);
+      const canonicalReference = `${columnNumberToLetters(column)}${row}`;
+      if (seenCommentCells.has(canonicalReference)) throw new InvalidWorkbookError(`Duplicate comment for cell ${canonicalReference}.`);
+      seenCommentCells.add(canonicalReference);
+      const authorId = parseIntegerAttribute(comment, 'authorId', 0, Math.max(0, authors.length - 1));
+      if (authors.length === 0) throw new InvalidWorkbookError('A comment refers to a missing author.');
+      const textNode = child(comment, 'text');
+      if (!textNode) throw new InvalidWorkbookError(`Comment at ${reference} is missing its text.`);
+      const text = descendants(textNode, 't').map(textContent).join('');
+      try {
+        worksheet.getCell(row, column).note = { text, author: authors[authorId]! };
+      } catch (error) {
+        throw new InvalidWorkbookError(`Comment at ${reference} is invalid.`, { cause: error });
+      }
+    }
+  }
+}
+
+function parseConditionalFormatting(node: XmlNode, worksheet: ReturnType<Workbook['addWorksheet']>, styleTable: StyleTable): void {
+  const range = node.attributes.sqref;
+  if (!range) throw new InvalidWorkbookError('A conditional formatting block is missing its range.');
+  if (node.children.some(childNode => localNameOf(childNode.name) !== 'cfRule')) {
+    throw new UnsupportedFeatureError('Conditional formatting extensions are not supported.');
+  }
+  for (const ruleNode of node.children) {
+    const type = ruleNode.attributes.type;
+    if (type !== 'cellIs' && type !== 'expression') {
+      throw new UnsupportedFeatureError(`Conditional formatting rule type is not supported: ${type ?? '(missing)'}.`);
+    }
+    const allowedAttributes = new Set(['type', 'dxfId', 'priority', 'operator', 'stopIfTrue']);
+    if (Object.keys(ruleNode.attributes).some(attribute => !allowedAttributes.has(attribute))) {
+      throw new UnsupportedFeatureError(`Conditional formatting rule ${type} uses unsupported options.`);
+    }
+    if (ruleNode.children.some(item => localNameOf(item.name) !== 'formula')) {
+      throw new UnsupportedFeatureError(`Conditional formatting rule ${type} contains unsupported child elements.`);
+    }
+    const dxfId = ruleNode.attributes.dxfId;
+    if (dxfId === undefined) throw new InvalidWorkbookError('A conditional formatting rule is missing its differential style reference.');
+    const dxfIndex = parseIndex(dxfId, styleTable.differentialStyles.length, 'conditional formatting differential style');
+    const priority = parseIntegerAttribute(ruleNode, 'priority', 1, Number.MAX_SAFE_INTEGER);
+    const formula = ruleNode.children.filter(item => localNameOf(item.name) === 'formula').map(textContent);
+    const operator = ruleNode.attributes.operator as ConditionalFormattingOperator | undefined;
+    const style = styleTable.differentialStyles[dxfIndex]!;
+    const stopIfTrue = boolAttribute(ruleNode, 'stopIfTrue');
+    try {
+      worksheet.addConditionalFormatting({
+        range,
+        type,
+        formula,
+        ...(operator ? { operator } : {}),
+        style,
+        priority,
+        ...(stopIfTrue !== undefined ? { stopIfTrue } : {}),
+      });
+    } catch (error) {
+      throw new InvalidWorkbookError(`Conditional formatting rule at ${range} is invalid.`, { cause: error });
+    }
   }
 }
 
@@ -302,6 +501,34 @@ function parseStyleTable(root: XmlNode): StyleTable {
   const borders = (child(root, 'borders')?.children ?? []).filter(node => localNameOf(node.name) === 'border').map(parseBorder);
   if (borders.length === 0) borders.push({});
   const xfs = (child(root, 'cellXfs')?.children ?? []).filter(node => localNameOf(node.name) === 'xf');
+  const differentialStyles = (child(root, 'dxfs')?.children ?? []).filter(node => localNameOf(node.name) === 'dxf').map(node => {
+    if (node.children.some(item => !['font', 'fill', 'border'].includes(localNameOf(item.name)))) {
+      throw new UnsupportedFeatureError('Conditional formatting differential styles may use only font, fill, and border.');
+    }
+    const differential: Pick<CellStyle, 'font' | 'fill' | 'border'> = {};
+    const font = child(node, 'font');
+    if (font) {
+      const supportedFontItems = new Set(['b', 'i', 'u', 'sz', 'name', 'rFont', 'color']);
+      if (font.children.some(item => !supportedFontItems.has(localNameOf(item.name)))) {
+        throw new UnsupportedFeatureError('Conditional formatting font properties include unsupported settings.');
+      }
+      differential.font = parseFont(font);
+    }
+    const fill = child(node, 'fill');
+    if (fill) {
+      const parsedFill = parseFill(fill);
+      if (!parsedFill) throw new UnsupportedFeatureError('Conditional formatting gradient fills are not supported.');
+      differential.fill = parsedFill;
+    }
+    const border = child(node, 'border');
+    if (border) {
+      if (border.children.some(item => !['left', 'right', 'top', 'bottom'].includes(localNameOf(item.name)))) {
+        throw new UnsupportedFeatureError('Conditional formatting diagonal borders are not supported.');
+      }
+      differential.border = parseBorder(border);
+    }
+    return differential;
+  });
   const styles: CellStyle[] = [];
   const dateStyles: boolean[] = [];
   for (const xf of xfs) {
@@ -325,8 +552,8 @@ function parseStyleTable(root: XmlNode): StyleTable {
     styles.push(style);
     dateStyles.push(numFmt ? isDateNumberFormat(numFmt) : false);
   }
-  if (styles.length === 0) return { styles: [{}], dateStyles: [false] };
-  return { styles, dateStyles };
+  if (styles.length === 0) return { styles: [{}], dateStyles: [false], differentialStyles };
+  return { styles, dateStyles, differentialStyles };
 }
 
 function parseFont(node: XmlNode): NonNullable<CellStyle['font']> {
@@ -478,6 +705,12 @@ function boolAttribute(node: XmlNode, name: string): boolean | undefined {
   throw new InvalidWorkbookError(`Invalid boolean ${name} in worksheet XML.`);
 }
 
+function parseBoolean(value: string, label: string): boolean {
+  if (value === '1' || value === 'true') return true;
+  if (value === '0' || value === 'false') return false;
+  throw new InvalidWorkbookError(`Table attribute ${label} has an invalid boolean value.`);
+}
+
 function excelSerialToDate(serial: number): Date {
   const date = new Date(Date.UTC(1899, 11, 30) + serial * 86_400_000);
   if (!Number.isFinite(date.getTime())) throw new InvalidWorkbookError('A date cell contains an unsupported serial value.');
@@ -546,6 +779,35 @@ async function readEntryText(entry: FileEntry, maxBytes: number): Promise<string
   } catch (error) {
     throw new InvalidWorkbookError(`XLSX part is not valid UTF-8: ${entry.filename}.`, { cause: error });
   }
+}
+
+async function readEntryBytes(entry: FileEntry, maxBytes: number): Promise<Uint8Array> {
+  if (entry.uncompressedSize > maxBytes) throw new ResourceLimitError(`XLSX part exceeds its read limit: ${entry.filename}.`);
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  const output = new WritableStream<Uint8Array>({
+    write(chunk) {
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) throw new ResourceLimitError(`XLSX part exceeds its read limit: ${entry.filename}.`);
+      chunks.push(chunk.slice());
+    },
+  });
+  await entry.getData(output, { useWebWorkers: false, checkSignature: true });
+  const bytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+function parseAnchorCoordinate(parent: XmlNode, elementName: string, min: number, max: number): number {
+  const coordinate = child(parent, elementName);
+  if (!coordinate) throw new InvalidWorkbookError(`An image anchor is missing its ${elementName} coordinate.`);
+  const value = Number(textContent(coordinate));
+  if (!Number.isInteger(value) || value < min || value > max) throw new InvalidWorkbookError(`An image anchor has an invalid ${elementName} coordinate.`);
+  return value;
 }
 
 function relationshipPartPath(partPath: string): string {

@@ -121,6 +121,63 @@ export interface AutoFilterRange {
   to: CellAddress;
 }
 
+export interface TableColumn {
+  name: string;
+}
+
+export interface TableStyleOptions {
+  name?: string;
+  showFirstColumn?: boolean;
+  showLastColumn?: boolean;
+  showRowStripes?: boolean;
+  showColumnStripes?: boolean;
+}
+
+/** Creates an Excel table over existing worksheet cells. The first row is the header row. */
+export interface WorksheetTableOptions {
+  name: string;
+  ref: string;
+  columns: readonly (string | TableColumn)[];
+  style?: TableStyleOptions;
+}
+
+export interface WorksheetTable extends WorksheetTableOptions {
+  id: number;
+  columns: TableColumn[];
+}
+
+export type ConditionalFormattingOperator =
+  | 'between' | 'notBetween' | 'equal' | 'notEqual' | 'greaterThan' | 'lessThan'
+  | 'greaterThanOrEqual' | 'lessThanOrEqual';
+
+export interface ConditionalFormattingRule {
+  range: string;
+  type: 'cellIs' | 'expression';
+  formula: string | readonly string[];
+  operator?: ConditionalFormattingOperator;
+  style: Pick<CellStyle, 'font' | 'fill' | 'border'>;
+  priority?: number;
+  stopIfTrue?: boolean;
+}
+
+export type ImageExtension = 'png' | 'jpeg';
+
+export interface WorksheetImageOptions {
+  /** Cell range occupied by the image, for example `B2:E8`. */
+  range: string;
+  data: Uint8Array;
+  extension: ImageExtension;
+}
+
+export interface WorksheetImage extends WorksheetImageOptions {
+  id: number;
+}
+
+export interface CellNote {
+  text: string;
+  author?: string;
+}
+
 export interface ListDataValidation {
   type: 'list';
   allowBlank?: boolean;

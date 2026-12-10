@@ -12,6 +12,9 @@ The documentation is organized like a spreadsheet library guide: install the pac
 - [Columns, rows, and cells](#columns-rows-and-cells)
 - [Cell values](#cell-values)
 - [Styles and formatting](#styles-and-formatting)
+- [Tables](#tables)
+- [Images](#images)
+- [Cell notes](#cell-notes)
 - [AutoFilter and data validation](#autofilter-and-data-validation)
 - [Worksheet views, visibility, and protection](#worksheet-views-visibility-and-protection)
 - [Writing XLSX files](#writing-xlsx-files)
@@ -121,7 +124,16 @@ worksheet.eachRow((row, rowNumber) => {
 });
 ```
 
-This is a sparse workbook model: only created or loaded cells are stored. It does not currently implement row insertion, deletion, splicing, or merged cells.
+This is a sparse workbook model: only created or loaded cells are stored. It does not currently implement row insertion, deletion, or splicing. Merged ranges are supported with `mergeCells()` and `unmergeCells()`.
+
+```js
+worksheet.mergeCells('A1:C1');
+worksheet.getCell(1, 1).value = 'Quarterly report';
+// Remove the merge later with:
+worksheet.unmergeCells('A1:C1');
+```
+
+The range must run from its top-left address to its bottom-right address, span at least two cells, and not overlap another merged range. Only the top-left cell may contain a value. Existing merged ranges are read from XLSX files and written back when the workbook is saved.
 
 ## Cell values
 
@@ -170,7 +182,84 @@ worksheet.getCell(2, 4).border = {
 };
 ```
 
-Conditional formatting, theme management, and rich-text run layout beyond the supported run font fields are not implemented.
+Add formula-based or cell-value conditional formatting with font, fill, and border differential styles:
+
+```js
+worksheet.addConditionalFormatting({
+  range: 'D2:D100',
+  type: 'cellIs',
+  operator: 'greaterThan',
+  formula: '100',
+  style: {
+    font: { bold: true, color: { argb: 'FF9C0006' } },
+    fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFC7CE' } },
+  },
+  stopIfTrue: true,
+});
+
+worksheet.addConditionalFormatting({
+  range: 'A2:C100',
+  type: 'expression',
+  formula: '=MOD(ROW(),2)=0',
+  style: { fill: { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEAF2F8' } } },
+});
+```
+
+Cell-value rules support `between`, `notBetween`, `equal`, `notEqual`, `greaterThan`, `lessThan`, `greaterThanOrEqual`, and `lessThanOrEqual`. Formula rules require one formula; cell-value rules require one or two formula values based on the operator. Priority is assigned automatically unless supplied. Color scales, data bars, icon sets, text/time-period rules, and differential alignment or number formats are not supported; the reader raises `UnsupportedFeatureError` for unsupported rules or differential-style properties. Theme management and richer rich-text run layout are also not implemented.
+
+## Tables
+
+Create a table over worksheet cells that already contain a header row and data:
+
+```js
+const worksheet = workbook.addWorksheet('Orders');
+worksheet.addRow(['Product', 'Quantity', 'Price']);
+worksheet.addRow(['Notebook', 4, 3.5]);
+worksheet.addRow(['Pen', 12, 1.25]);
+
+worksheet.addTable({
+  name: 'OrderTable',
+  ref: 'A1:C3',
+  columns: ['Product', 'Quantity', 'Price'],
+  style: {
+    name: 'TableStyleMedium2',
+    showRowStripes: true,
+  },
+});
+```
+
+The range includes the header row and all table data rows. The first worksheet row in the range is the table header; supplied column names must match existing header values, or they are written into empty header cells. Table names and column names must be unique, and table ranges on the same worksheet cannot overlap one another or merged cells. The reader and writer preserve table names, ranges, column names, built-in table styles, and style flags.
+
+Table totals rows, calculated columns, custom filter/sort criteria, and slicers are not modeled yet. The reader reports a typed `UnsupportedFeatureError` when these appear in an input table.
+
+## Images
+
+Embed a PNG or JPEG image and anchor it to a cell range. The range is inclusive; the image is stretched to fill the range:
+
+```js
+const imageBytes = new Uint8Array(await imageFile.arrayBuffer());
+
+worksheet.addImage({
+  data: imageBytes,
+  extension: 'png',
+  range: 'B2:E8',
+});
+```
+
+The package supports embedded PNG and JPEG pictures with two-cell anchors. Each image is limited to 25 MiB, and images in one workbook are limited to 50 MiB total. SVG, GIF, BMP, external linked images, charts, shapes, and precise sub-cell offsets are not supported. Imported pictures are normalized to the cell range they occupy.
+
+## Cell notes
+
+Set a traditional Excel note on a cell with `note.text` and an optional author:
+
+```js
+worksheet.getCell(2, 2).note = {
+  text: 'Confirm this value with the project owner.',
+  author: 'Veera',
+};
+```
+
+The reader and writer preserve note text and author. Threaded comments, rich-text formatting inside notes, and note box position/format customization are not modeled.
 
 ## AutoFilter and data validation
 
@@ -387,12 +476,12 @@ The package entry point can be bundled for browser use. Browser compatibility de
 | Area | Supported now | Not currently supported |
 | --- | --- | --- |
 | Workbook and sheets | Create workbook/sheets, rename and look up sheets, visible/hidden/very-hidden state, freeze panes | Workbook properties, zoom, sheet removal, page setup, headers/footers |
-| Rows and columns | Keyed or positional `addRow`, sparse cell access, iteration, column keys/width/hidden/style | Insert/delete/splice rows, merged cells, outline/group features |
+| Rows and columns | Keyed or positional `addRow`, sparse cell access, iteration, column keys/width/hidden/style, merged ranges | Insert/delete/splice rows, outline/group features |
 | Cell values | String, number, boolean, date, null, formula with cached result, external hyperlink, rich text, Excel error | Formula calculation, shared/array formulas, internal hyperlinks |
-| Formatting | Font, pattern fill, number format, alignment, cell borders, cell locked/hidden flags | Conditional formatting, full theme/style feature set |
-| Worksheet behavior | AutoFilter range, list/whole/decimal/date/text-length validation, protection, frozen panes, hidden columns/sheets | Tables, charts, images, comments/notes, pivots, custom-formula validation |
+| Formatting | Font, pattern fill, number format, alignment, cell borders, cell locked/hidden flags, formula and cell-value conditional formatting with font/fill/border | Color scales, data bars, icon sets, other rule types, differential alignment/number formats, full theme/style feature set |
+| Worksheet behavior | AutoFilter range, tables with header columns and style settings, embedded PNG/JPEG images, traditional cell notes, list/whole/decimal/date/text-length validation, protection, frozen panes, merged ranges, hidden columns/sheets | Charts, shapes, threaded comments, pivots, table totals/calculated columns, slicers, custom-formula validation |
 | File formats | XLSX buffer writing and bounded XLSX reading | XLS, CSV, streaming reader/writer, JSON serialization |
-| XLSX input structures | The workbook structures represented by the model | Defined names, external workbook references, 1904 date system, merged cells, tables, conditional formatting, drawings, and unsupported extension parts |
+| XLSX input structures | The workbook structures represented by the model, including merged ranges, basic tables, supported conditional formatting rules, image drawings, and traditional notes | Defined names, external workbook references, 1904 date system, unsupported conditional formatting rules, charts/shapes, threaded comments, and unsupported extension parts |
 
 When the reader encounters an unsupported structure, it reports a typed `UnsupportedFeatureError` rather than claiming to preserve that feature. If your files depend on unsupported features, use a parser or writer that supports those features.
 

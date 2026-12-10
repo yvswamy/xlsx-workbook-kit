@@ -1,10 +1,11 @@
 import { ValidationError } from '../errors.js';
-import type { CellAlignment, CellBorder, CellFill, CellFont, CellProtection, CellStyle, CellValue, DataValidation, FormulaValue, HyperlinkValue, RichTextValue } from '../types.js';
+import type { CellAlignment, CellBorder, CellFill, CellFont, CellNote, CellProtection, CellStyle, CellValue, DataValidation, FormulaValue, HyperlinkValue, RichTextValue } from '../types.js';
 
 export class Cell {
   private _value: CellValue = null;
   readonly style: CellStyle = { protection: { locked: true } };
   dataValidation: DataValidation | undefined;
+  private _note: CellNote | undefined;
 
   constructor(
     readonly row: number,
@@ -18,6 +19,23 @@ export class Cell {
 
   set value(value: CellValue | undefined) {
     this._value = value ?? null;
+  }
+
+  get note(): CellNote | undefined {
+    return this._note;
+  }
+
+  set note(value: CellNote | undefined) {
+    if (value === undefined) {
+      this._note = undefined;
+      return;
+    }
+    if (!value || typeof value.text !== 'string') throw new ValidationError('Cell note text must be a string.');
+    if (value.text.length > 32_767) throw new ValidationError('Cell note text cannot exceed 32767 characters.');
+    if (value.author !== undefined && (typeof value.author !== 'string' || value.author.length > 255)) {
+      throw new ValidationError('Cell note author must be a string of no more than 255 characters.');
+    }
+    this._note = { text: value.text, ...(value.author !== undefined ? { author: value.author } : {}) };
   }
 
   get text(): string {

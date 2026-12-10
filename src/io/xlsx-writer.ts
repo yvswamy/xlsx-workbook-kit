@@ -1,6 +1,6 @@
-import { TextReader, Uint8ArrayWriter, ZipWriter } from '@zip.js/zip.js';
-import { ValidationError, UnsupportedFeatureError } from '../errors.js';
-import type { CellFont, CellValue, DataValidation, FormulaValue, HyperlinkValue, RichTextValue, WorksheetProtectionOptions } from '../types.js';
+import { TextReader, Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.js/zip.js';
+import { ResourceLimitError, ValidationError, UnsupportedFeatureError } from '../errors.js';
+import type { CellFont, CellValue, ConditionalFormattingRule, DataValidation, FormulaValue, HyperlinkValue, RichTextValue, WorksheetProtectionOptions } from '../types.js';
 import type { ArchiveLimits } from '../security/archive-policy.js';
 import { Worksheet } from '../model/worksheet.js';
 import type { Workbook } from '../model/workbook.js';
@@ -14,11 +14,16 @@ const PACKAGE_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relations
 interface WorksheetPart {
   xml: string;
   relationships?: string;
+  tables: Array<{ path: string; xml: string }>;
+  drawings: Array<{ path: string; xml: string; relationships: string; media: Array<{ path: string; data: Uint8Array }> }>;
+  notes: Array<{ commentsPath: string; commentsXml: string; vmlPath: string; vmlXml: string }>;
 }
 
-interface HyperlinkRelationship {
+interface WorksheetRelationship {
   id: string;
   target: string;
+  type: string;
+  targetMode?: string;
 }
 
 /** XLSX serialization and workbook read/write operations. */
@@ -28,12 +33,33 @@ export class XlsxWriter {
   async writeBuffer(): Promise<ArrayBuffer> {
     const worksheets = this.workbook.worksheets;
     if (worksheets.length === 0) throw new ValidationError('An XLSX workbook must contain at least one worksheet.');
+    const imageIds = new Set<number>();
+    for (const worksheet of worksheets) {
+      for (const image of worksheet.images) {
+        if (!Number.isInteger(image.id) || image.id < 1 || imageIds.has(image.id)) throw new ValidationError(`Image ID must be a unique positive integer: ${image.id}.`);
+        imageIds.add(image.id);
+        if (!(image.data instanceof Uint8Array) || image.data.byteLength === 0 || image.data.byteLength > 25 * 1024 * 1024) throw new ResourceLimitError(`Image ${image.id} must contain between 1 byte and 25 MiB of image data.`);
+        if (image.extension !== 'png' && image.extension !== 'jpeg') throw new ValidationError(`Unsupported image extension: ${image.extension}.`);
+        if (!hasValidImageSignature(image.data, image.extension)) throw new ValidationError(`Image ${image.id} bytes do not match the ${image.extension} format.`);
+        imageRangeAnchors(image.range);
+      }
+    }
+    const totalImageBytes = worksheets.reduce((total, worksheet) => total + worksheet.images.reduce((sheetTotal, image) => sheetTotal + image.data.byteLength, 0), 0);
+    if (totalImageBytes > 50 * 1024 * 1024) throw new ResourceLimitError('Images in the workbook exceed the 50 MiB total image limit.');
     const styles = collectStyles(worksheets);
 
     const zipWriter = new ZipWriter(new Uint8ArrayWriter(), { level: 6 });
     const addText = (path: string, content: string) => zipWriter.add(path, new TextReader(content));
 
-    await addText('[Content_Types].xml', createContentTypes(worksheets.length));
+    const tables = worksheets.flatMap(worksheet => worksheet.tables);
+    const imageExtensions = [...new Set(worksheets.flatMap(worksheet => worksheet.images.map(image => image.extension)))];
+    const drawingWorksheetIds = worksheets.filter(worksheet => worksheet.images.length > 0).map(worksheet => worksheet.id);
+    const noteWorksheetIds = worksheets.filter(worksheet => {
+      let found = false;
+      worksheet.eachCell(cell => { if (cell.note) found = true; });
+      return found;
+    }).map(worksheet => worksheet.id);
+    await addText('[Content_Types].xml', createContentTypes(worksheets.length, tables.map(table => table.id), drawingWorksheetIds, imageExtensions, noteWorksheetIds));
     await addText('_rels/.rels', createRootRelationships());
     await addText('xl/workbook.xml', createWorkbookXml(worksheets));
     await addText('xl/_rels/workbook.xml.rels', createWorkbookRelationships(worksheets.length));
@@ -44,6 +70,16 @@ export class XlsxWriter {
       await addText(`xl/worksheets/sheet${worksheet.id}.xml`, part.xml);
       if (part.relationships) {
         await addText(`xl/worksheets/_rels/sheet${worksheet.id}.xml.rels`, part.relationships);
+      }
+      for (const table of part.tables) await addText(table.path, table.xml);
+      for (const drawing of part.drawings) {
+        await addText(drawing.path, drawing.xml);
+        await addText(`xl/drawings/_rels/drawing${worksheet.id}.xml.rels`, drawing.relationships);
+        for (const media of drawing.media) await zipWriter.add(media.path, new Uint8ArrayReader(media.data));
+      }
+      for (const noteParts of part.notes) {
+        await addText(noteParts.commentsPath, noteParts.commentsXml);
+        await addText(noteParts.vmlPath, noteParts.vmlXml);
       }
     }
 
@@ -58,11 +94,16 @@ export class XlsxWriter {
   }
 }
 
-function createContentTypes(worksheetCount: number): string {
+function createContentTypes(worksheetCount: number, tableIds: readonly number[], drawingWorksheetIds: readonly number[], imageExtensions: readonly string[], noteWorksheetIds: readonly number[]): string {
   const sheets = Array.from({ length: worksheetCount }, (_, index) =>
     `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
   ).join('');
-  return xmlDocument(`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets}</Types>`);
+  const tableOverrides = tableIds.map(id => `<Override PartName="/xl/tables/table${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`).join('');
+  const drawingOverrides = drawingWorksheetIds.map(id => `<Override PartName="/xl/drawings/drawing${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>`).join('');
+  const imageDefaults = imageExtensions.map(extension => `<Default Extension="${extension}" ContentType="image/${extension === 'jpeg' ? 'jpeg' : extension}"/>`).join('');
+  const noteOverrides = noteWorksheetIds.map(id => `<Override PartName="/xl/comments${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>`).join('');
+  const vmlDefault = noteWorksheetIds.length > 0 ? '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>' : '';
+  return xmlDocument(`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${imageDefaults}${vmlDefault}<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets}${tableOverrides}${drawingOverrides}${noteOverrides}</Types>`);
 }
 
 function createRootRelationships(): string {
@@ -88,6 +129,7 @@ function collectStyles(worksheets: readonly Worksheet[]): StyleRegistry {
   const styles = new StyleRegistry();
   for (const worksheet of worksheets) {
     for (const column of worksheet.columnsList) styles.register(column.style);
+    for (const rule of worksheet.conditionalFormatting) styles.registerDifferential(rule.style);
     worksheet.eachRow(row => {
       styles.register(row.style);
       row.eachCell(cell => styles.register(cell.style));
@@ -98,7 +140,7 @@ function collectStyles(worksheets: readonly Worksheet[]): StyleRegistry {
 
 async function createWorksheetPart(worksheet: Worksheet, styles: StyleRegistry): Promise<WorksheetPart> {
   const rows: string[] = [];
-  const relationships: HyperlinkRelationship[] = [];
+  const relationships: WorksheetRelationship[] = [];
   const hyperlinks: string[] = [];
   const validations = new Map<string, DataValidation>();
   for (const item of worksheet.dataValidations) validations.set(item.address, item.validation);
@@ -130,14 +172,136 @@ async function createWorksheetPart(worksheet: Worksheet, styles: StyleRegistry):
   const autoFilter = worksheet.autoFilter
     ? `<autoFilter ref="${cellAddress(worksheet.autoFilter.from.row, worksheet.autoFilter.from.column)}:${cellAddress(worksheet.autoFilter.to.row, worksheet.autoFilter.to.column)}"/>`
     : '';
+  const mergeCells = worksheet.mergedCells.length > 0
+    ? `<mergeCells count="${worksheet.mergedCells.length}">${worksheet.mergedCells.map(ref => `<mergeCell ref="${escapeXmlAttribute(ref)}"/>`).join('')}</mergeCells>`
+    : '';
+  const conditionalFormatting = serializeConditionalFormatting(worksheet, styles);
   const dataValidations = serializeDataValidations(validations);
   const hyperlinkPart = hyperlinks.length > 0 ? `<hyperlinks>${hyperlinks.join('')}</hyperlinks>` : '';
+  const tableParts = worksheet.tables.map(table => {
+    const relationshipId = `rId${relationships.length + 1}`;
+    relationships.push({ id: relationshipId, target: `../tables/table${table.id}.xml`, type: `${REL_NS}/table` });
+    return `<tablePart r:id="${relationshipId}"/>`;
+  });
+  const tablePartsXml = tableParts.length > 0 ? `<tableParts count="${tableParts.length}">${tableParts.join('')}</tableParts>` : '';
+  const drawings = worksheet.images.length > 0 ? [serializeDrawing(worksheet)] : [];
+  const drawingRelationshipId = drawings.length > 0 ? `rId${relationships.length + 1}` : undefined;
+  if (drawingRelationshipId) relationships.push({ id: drawingRelationshipId, target: `../drawings/drawing${worksheet.id}.xml`, type: `${REL_NS}/drawing` });
+  const drawingXmlRef = drawingRelationshipId ? `<drawing r:id="${drawingRelationshipId}"/>` : '';
+  const notes = serializeNotes(worksheet);
+  let legacyDrawing = '';
+  if (notes.length > 0) {
+    const vmlRelationshipId = `rId${relationships.length + 1}`;
+    relationships.push({ id: vmlRelationshipId, target: `../drawings/commentsDrawing${worksheet.id}.vml`, type: `${REL_NS}/vmlDrawing` });
+    legacyDrawing = `<legacyDrawing r:id="${vmlRelationshipId}"/>`;
+    relationships.push({ id: `rId${relationships.length + 1}`, target: `../comments${worksheet.id}.xml`, type: `${REL_NS}/comments` });
+  }
   const sheetViews = createSheetViews(worksheet);
-  const xml = xmlDocument(`<worksheet xmlns="${MAIN_NS}" xmlns:r="${REL_NS}">${sheetViews}<sheetFormatPr defaultRowHeight="${formatNumber(worksheet.defaultRowHeight)}"/>${cols}${sheetData}${protection}${autoFilter}${dataValidations}${hyperlinkPart}</worksheet>`);
+  const xml = xmlDocument(`<worksheet xmlns="${MAIN_NS}" xmlns:r="${REL_NS}">${sheetViews}<sheetFormatPr defaultRowHeight="${formatNumber(worksheet.defaultRowHeight)}"/>${cols}${sheetData}${protection}${autoFilter}${mergeCells}${conditionalFormatting}${dataValidations}${hyperlinkPart}${drawingXmlRef}${legacyDrawing}${tablePartsXml}</worksheet>`);
   const rels = relationships.length > 0
-    ? xmlDocument(`<Relationships xmlns="${PACKAGE_REL_NS}">${relationships.map(item => `<Relationship Id="${item.id}" Type="${REL_NS}/hyperlink" Target="${escapeXmlAttribute(item.target)}" TargetMode="External"/>`).join('')}</Relationships>`)
+    ? xmlDocument(`<Relationships xmlns="${PACKAGE_REL_NS}">${relationships.map(item => `<Relationship Id="${item.id}" Type="${item.type}" Target="${escapeXmlAttribute(item.target)}"${item.targetMode ? ` TargetMode="${item.targetMode}"` : ''}/>`).join('')}</Relationships>`)
     : undefined;
-  return rels === undefined ? { xml } : { xml, relationships: rels };
+  const tables = worksheet.tables.map(table => ({
+    path: `xl/tables/table${table.id}.xml`,
+    xml: serializeTable(table),
+  }));
+  return { xml, ...(rels !== undefined ? { relationships: rels } : {}), tables, drawings, notes };
+}
+
+function serializeNotes(worksheet: Worksheet): WorksheetPart['notes'] {
+  const cells: Cell[] = [];
+  worksheet.eachCell(cell => { if (cell.note) cells.push(cell); });
+  if (cells.length === 0) return [];
+  cells.sort((a, b) => a.row - b.row || a.column - b.column);
+  const authors = [...new Set(cells.map(cell => cell.note!.author ?? 'Author'))];
+  const authorIds = new Map(authors.map((author, index) => [author, index]));
+  const authorXml = authors.map(author => `<author>${escapeXmlText(author)}</author>`).join('');
+  const comments = cells.map(cell => {
+    const note = cell.note!;
+    if (typeof note.text !== 'string' || note.text.length > 32_767 || (note.author !== undefined && (typeof note.author !== 'string' || note.author.length > 255))) {
+      throw new ValidationError(`Cell note at ${cell.address} has invalid text or author metadata.`);
+    }
+    const authorId = authorIds.get(note.author ?? 'Author')!;
+    return `<comment ref="${cell.address}" authorId="${authorId}"><text><t xml:space="preserve">${escapeXmlText(note.text)}</t></text></comment>`;
+  }).join('');
+  const commentsXml = xmlDocument(`<comments xmlns="${MAIN_NS}"><authors>${authorXml}</authors><commentList>${comments}</commentList></comments>`);
+  const shapes = cells.map((cell, index) => {
+    const row = cell.row - 1;
+    const column = cell.column - 1;
+    return `<v:shape id="_x0000_s${1025 + index}" type="#_x0000_t202" style="position:absolute;visibility:hidden;width:108pt;height:59pt" fillcolor="#ffffe1" o:insetmode="auto"><v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/><v:path o:connecttype="none"/><v:textbox><div style="text-align:left"/></v:textbox><x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>${column + 1}, 15, ${row}, 2, ${column + 5}, 15, ${row + 6}, 4</x:Anchor><x:AutoFill>False</x:AutoFill><x:Row>${row}</x:Row><x:Column>${column}</x:Column></x:ClientData></v:shape>`;
+  }).join('');
+  const vmlXml = xmlDocument(`<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout><v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>${shapes}</xml>`);
+  return [{ commentsPath: `xl/comments${worksheet.id}.xml`, commentsXml, vmlPath: `xl/drawings/commentsDrawing${worksheet.id}.vml`, vmlXml }];
+}
+
+function serializeDrawing(worksheet: Worksheet): WorksheetPart['drawings'][number] {
+  const relationships: string[] = [];
+  const anchors = worksheet.images.map((image, index) => {
+    const relationshipId = `rId${index + 1}`;
+    relationships.push(`<Relationship Id="${relationshipId}" Type="${REL_NS}/image" Target="../media/image${image.id}.${image.extension}"/>`);
+    const { from, to } = imageRangeAnchors(image.range);
+    return `<xdr:twoCellAnchor><xdr:from><xdr:col>${from.column}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${from.row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>${to.column}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${to.row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${index + 1}" name="Image ${image.id}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="${relationshipId}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>`;
+  }).join('');
+  const xml = xmlDocument(`<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="${REL_NS}">${anchors}</xdr:wsDr>`);
+  const rels = xmlDocument(`<Relationships xmlns="${PACKAGE_REL_NS}">${relationships.join('')}</Relationships>`);
+  return {
+    path: `xl/drawings/drawing${worksheet.id}.xml`,
+    xml,
+    relationships: rels,
+    media: worksheet.images.map(image => ({ path: `xl/media/image${image.id}.${image.extension}`, data: image.data })),
+  };
+}
+
+function imageRangeAnchors(range: string): { from: { row: number; column: number }; to: { row: number; column: number } } {
+  const [start, end] = range.split(':');
+  const from = imageCellAddress(start!);
+  const bottomRight = imageCellAddress(end ?? start!);
+  return {
+    from: { row: from.row - 1, column: from.column - 1 },
+    to: { row: bottomRight.row, column: bottomRight.column },
+  };
+}
+
+function imageCellAddress(address: string): { row: number; column: number } {
+  const match = /^([A-Z]{1,3})([1-9]\d*)$/.exec(address);
+  if (!match) throw new ValidationError(`Invalid image anchor address: ${address}.`);
+  const column = [...match[1]!].reduce((value, letter) => value * 26 + letter.charCodeAt(0) - 64, 0);
+  const row = Number(match[2]);
+  if (row > 1_048_576 || column > 16_384) throw new ValidationError(`Image anchor address is outside Excel limits: ${address}.`);
+  return { row, column };
+}
+
+function hasValidImageSignature(data: Uint8Array, extension: 'png' | 'jpeg'): boolean {
+  if (extension === 'png') return data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47 && data[4] === 0x0d && data[5] === 0x0a && data[6] === 0x1a && data[7] === 0x0a;
+  return data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+}
+
+function serializeConditionalFormatting(worksheet: Worksheet, styles: StyleRegistry): string {
+  const grouped = new Map<string, ConditionalFormattingRule[]>();
+  for (const rule of worksheet.conditionalFormatting) {
+    const rules = grouped.get(rule.range) ?? [];
+    rules.push(rule);
+    grouped.set(rule.range, rules);
+  }
+  return [...grouped].map(([range, rules]) => {
+    const serializedRules = [...rules].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0)).map(rule => {
+      const dxfId = styles.registerDifferential(rule.style);
+      const operator = rule.type === 'cellIs' ? ` operator="${rule.operator}"` : '';
+      const priority = rule.priority ?? 1;
+      const stopIfTrue = rule.stopIfTrue ? ' stopIfTrue="1"' : '';
+      const formulae = typeof rule.formula === 'string' ? [rule.formula] : rule.formula;
+      return `<cfRule type="${rule.type}" dxfId="${dxfId}" priority="${priority}"${operator}${stopIfTrue}>${formulae.map(formula => `<formula>${escapeXmlText(formula.startsWith('=') ? formula.slice(1) : formula)}</formula>`).join('')}</cfRule>`;
+    }).join('');
+    return `<conditionalFormatting sqref="${escapeXmlAttribute(range)}">${serializedRules}</conditionalFormatting>`;
+  }).join('');
+}
+
+function serializeTable(table: Worksheet['tables'][number]): string {
+  const columns = table.columns.map((column, index) => `<tableColumn id="${index + 1}" name="${escapeXmlAttribute(column.name)}"/>`).join('');
+  const style = table.style ?? {};
+  const styleName = style.name ?? 'TableStyleMedium2';
+  const bool = (value: boolean | undefined) => value ? '1' : '0';
+  return xmlDocument(`<table xmlns="${MAIN_NS}" id="${table.id}" name="${escapeXmlAttribute(table.name)}" displayName="${escapeXmlAttribute(table.name)}" ref="${escapeXmlAttribute(table.ref)}" totalsRowShown="0"><autoFilter ref="${escapeXmlAttribute(table.ref)}"/><tableColumns count="${table.columns.length}">${columns}</tableColumns><tableStyleInfo name="${escapeXmlAttribute(styleName)}" showFirstColumn="${bool(style.showFirstColumn)}" showLastColumn="${bool(style.showLastColumn)}" showRowStripes="${bool(style.showRowStripes)}" showColumnStripes="${bool(style.showColumnStripes)}"/></table>`);
 }
 
 function effectiveCellStyle(cellStyle: Cell['style'], rowStyle: Cell['style']): Cell['style'] {
@@ -148,7 +312,7 @@ function effectiveCellStyle(cellStyle: Cell['style'], rowStyle: Cell['style']): 
   return style;
 }
 
-function serializeCell(cell: Cell, styleId: number, relationships: HyperlinkRelationship[], hyperlinks: string[]): string {
+function serializeCell(cell: Cell, styleId: number, relationships: WorksheetRelationship[], hyperlinks: string[]): string {
   const value = cell.value;
   const style = styleId > 0 ? ` s="${styleId}"` : '';
   if (value === null) return `<c r="${cell.address}"${style}/>`;
@@ -163,7 +327,7 @@ function serializeCell(cell: Cell, styleId: number, relationships: HyperlinkRela
   if (isFormula(value)) return serializeFormula(cell, value, style);
   if (isHyperlink(value)) {
     const relationshipId = `rId${relationships.length + 1}`;
-    relationships.push({ id: relationshipId, target: value.hyperlink });
+    relationships.push({ id: relationshipId, target: value.hyperlink, type: `${REL_NS}/hyperlink`, targetMode: 'External' });
     const tooltip = value.tooltip ? ` tooltip="${escapeXmlAttribute(value.tooltip)}"` : '';
     hyperlinks.push(`<hyperlink ref="${cell.address}" r:id="${relationshipId}"${tooltip}/>`);
     return inlineStringCell(cell, value.text, style);
