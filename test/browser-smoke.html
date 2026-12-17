@@ -21,17 +21,35 @@
       const output = document.querySelector('#result');
       try {
         const source = new Workbook();
-        const sheet = source.addWorksheet('Browser Check');
-        sheet.columns = [{ header: 'Label', key: 'label' }, { header: 'Value', key: 'value' }];
+        source.properties = { creator: 'Browser', company: 'A & B' };
+        source.addWorksheet('Cover');
+        source.addWorksheet('Hidden', { state: 'hidden' });
+        source.addWorksheet('Lists', { state: 'veryHidden' });
+        const sheet = source.addWorksheet('Browser Check', { defaultColumnWidth: 18.5, defaultRowHeight: 22.5, zoomScale: 125, showGridLines: false, tabColor: { argb: 'FF4472C4' } });
+        source.activeWorksheet = sheet;
+        sheet.columns = [{ header: 'Label', key: 'label' }, { header: 'Value', key: 'value', width: 12 }];
         sheet.getRow(1).font = { bold: true };
+        sheet.getCell(1, 1).alignment = { horizontal: 'left', indent: 2 };
         sheet.addRow({ label: 'Browser generated', value: 42 });
+        sheet.getCell(3, 1).value = { text: 'Cover', hyperlink: '#Cover!A1' };
+        sheet.getCell(3, 2).value = { text: 'Email', hyperlink: 'mailto:team@example.com' };
 
         const buffer = await source.xlsx.writeBuffer();
         await assertSafeXlsx(buffer);
         const loaded = await new XlsxReader().readBuffer(buffer);
+        if (loaded.properties.creator !== 'Browser' || loaded.properties.company !== 'A & B') throw new Error('Workbook properties did not round-trip.');
+        if (loaded.worksheets.map(sheet => sheet.state).join(',') !== 'visible,hidden,veryHidden,visible') throw new Error('Sheet visibility did not round-trip.');
         const loadedSheet = loaded.getWorksheet('Browser Check');
+        if (loaded.activeWorksheet !== loadedSheet) throw new Error('Active worksheet did not round-trip.');
+        if (loadedSheet.defaultColumnWidth !== 18.5 || loadedSheet.getColumn(1).width !== 18.5 || loadedSheet.getColumn(2).width !== 12) throw new Error('Default column width did not round-trip.');
+        if (loadedSheet.defaultRowHeight !== 22.5) throw new Error('Default row height did not round-trip.');
+        if (loadedSheet.zoomScale !== 125) throw new Error('Worksheet zoom did not round-trip.');
+        if (loadedSheet.showGridLines !== false) throw new Error('Gridline visibility did not round-trip.');
+        if (loadedSheet.tabColor?.argb !== 'FF4472C4') throw new Error('Sheet tab color did not round-trip.');
+        if (loadedSheet.getCell(3, 1).value.hyperlink !== '#Cover!A1' || loadedSheet.getCell(3, 2).value.hyperlink !== 'mailto:team@example.com') throw new Error('Hyperlinks did not round-trip.');
         if (loadedSheet.getCell(2, 1).value !== 'Browser generated') throw new Error('Text value did not round-trip.');
         if (loadedSheet.getCell(2, 2).value !== 42) throw new Error('Numeric value did not round-trip.');
+        if (loadedSheet.getCell(1, 1).alignment?.indent !== 2) throw new Error('Cell indentation did not round-trip.');
         if (loadedSheet.getCell(1, 1).font.bold !== true) throw new Error('Cell formatting did not round-trip.');
 
         output.textContent = `PASS — browser write, archive preflight, read, and round-trip verified (${buffer.byteLength} bytes).`;

@@ -2,14 +2,58 @@ import { TextReader, Uint8ArrayReader, Uint8ArrayWriter, ZipWriter } from '@zip.
 import { ResourceLimitError, ValidationError, UnsupportedFeatureError } from '../errors.js';
 import type { CellFont, CellValue, ConditionalFormattingRule, DataValidation, FormulaValue, HyperlinkValue, RichTextValue, WorksheetProtectionOptions } from '../types.js';
 import type { ArchiveLimits } from '../security/archive-policy.js';
-import { Worksheet } from '../model/worksheet.js';
+import { DEFAULT_ROW_HEIGHT, Worksheet } from '../model/worksheet.js';
 import type { Workbook } from '../model/workbook.js';
 import { Cell, columnNumberToLetters } from '../model/cell.js';
-import { StyleRegistry } from './style-registry.js';
+import { colorXml, StyleRegistry } from './style-registry.js';
 
 const MAIN_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
 const REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const PACKAGE_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+
+interface PropertyPart {
+  path: string;
+  contentType: string;
+  relationship: string;
+  xml: string;
+}
+
+function createPropertyParts(properties: Workbook['properties']): PropertyPart[] {
+  if (!properties || typeof properties !== 'object' || Array.isArray(properties)) {
+    throw new ValidationError('Workbook properties must be an object.');
+  }
+  function text(tag: string, value?: string): string {
+    if (value === undefined) return '';
+    if (typeof value !== 'string') throw new ValidationError(`Workbook property ${tag} must be a string.`);
+    return `<${tag}>${escapeXmlText(value).replace(/\r/g, '&#13;')}</${tag}>`;
+  }
+
+  const parts: PropertyPart[] = [];
+  let core = '';
+  for (const key of ['creator', 'title', 'subject', 'description'] as const) core += text(`dc:${key}`, properties[key]);
+  for (const key of ['lastModifiedBy', 'keywords', 'category'] as const) core += text(`cp:${key}`, properties[key]);
+  for (const key of ['created', 'modified'] as const) {
+    const date = properties[key];
+    if (date === undefined) continue;
+    if (!(date instanceof Date) || !Number.isFinite(date.getTime()) || date.getUTCFullYear() < 1 || date.getUTCFullYear() > 9999) {
+      throw new ValidationError(`Workbook property ${key} must be a valid Date in years 0001–9999.`);
+    }
+    core += `<dcterms:${key} xsi:type="dcterms:W3CDTF">${date.toISOString()}</dcterms:${key}>`;
+  }
+  if (core) parts.push({
+    path: 'docProps/core.xml',
+    contentType: 'application/vnd.openxmlformats-package.core-properties+xml',
+    relationship: `${PACKAGE_REL_NS}/metadata/core-properties`,
+    xml: xmlDocument(`<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">${core}</cp:coreProperties>`),
+  });
+  if (properties.company !== undefined) parts.push({
+    path: 'docProps/app.xml',
+    contentType: 'application/vnd.openxmlformats-officedocument.extended-properties+xml',
+    relationship: `${REL_NS}/extended-properties`,
+    xml: xmlDocument(`<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">${text('Company', properties.company)}</Properties>`),
+  });
+  return parts;
+}
 
 interface WorksheetPart {
   xml: string;
@@ -48,6 +92,7 @@ export class XlsxWriter {
     if (totalImageBytes > 50 * 1024 * 1024) throw new ResourceLimitError('Images in the workbook exceed the 50 MiB total image limit.');
     const styles = collectStyles(worksheets);
 
+    const properties = createPropertyParts(this.workbook.properties);
     const zipWriter = new ZipWriter(new Uint8ArrayWriter(), { level: 6 });
     const addText = (path: string, content: string) => zipWriter.add(path, new TextReader(content));
 
@@ -59,9 +104,10 @@ export class XlsxWriter {
       worksheet.eachCell(cell => { if (cell.note) found = true; });
       return found;
     }).map(worksheet => worksheet.id);
-    await addText('[Content_Types].xml', createContentTypes(worksheets.length, tables.map(table => table.id), drawingWorksheetIds, imageExtensions, noteWorksheetIds));
-    await addText('_rels/.rels', createRootRelationships());
-    await addText('xl/workbook.xml', createWorkbookXml(worksheets));
+    await addText('[Content_Types].xml', createContentTypes(worksheets.length, tables.map(table => table.id), drawingWorksheetIds, imageExtensions, noteWorksheetIds, properties));
+    await addText('_rels/.rels', createRootRelationships(properties));
+    for (const part of properties) await addText(part.path, part.xml);
+    await addText('xl/workbook.xml', createWorkbookXml(worksheets, this.workbook.activeWorksheet));
     await addText('xl/_rels/workbook.xml.rels', createWorkbookRelationships(worksheets.length));
     await addText('xl/styles.xml', styles.toXml());
 
@@ -94,7 +140,8 @@ export class XlsxWriter {
   }
 }
 
-function createContentTypes(worksheetCount: number, tableIds: readonly number[], drawingWorksheetIds: readonly number[], imageExtensions: readonly string[], noteWorksheetIds: readonly number[]): string {
+function createContentTypes(worksheetCount: number, tableIds: readonly number[], drawingWorksheetIds: readonly number[], imageExtensions: readonly string[], noteWorksheetIds: readonly number[], properties: PropertyPart[]): string {
+  const propertyOverrides = properties.map(part => `<Override PartName="/${part.path}" ContentType="${part.contentType}"/>`).join('');
   const sheets = Array.from({ length: worksheetCount }, (_, index) =>
     `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`
   ).join('');
@@ -103,19 +150,24 @@ function createContentTypes(worksheetCount: number, tableIds: readonly number[],
   const imageDefaults = imageExtensions.map(extension => `<Default Extension="${extension}" ContentType="image/${extension === 'jpeg' ? 'jpeg' : extension}"/>`).join('');
   const noteOverrides = noteWorksheetIds.map(id => `<Override PartName="/xl/comments${id}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>`).join('');
   const vmlDefault = noteWorksheetIds.length > 0 ? '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>' : '';
-  return xmlDocument(`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${imageDefaults}${vmlDefault}<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets}${tableOverrides}${drawingOverrides}${noteOverrides}</Types>`);
+  return xmlDocument(`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>${imageDefaults}${vmlDefault}<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets}${tableOverrides}${drawingOverrides}${noteOverrides}${propertyOverrides}</Types>`);
 }
 
-function createRootRelationships(): string {
-  return xmlDocument(`<Relationships xmlns="${PACKAGE_REL_NS}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`);
+function createRootRelationships(properties: PropertyPart[]): string {
+  const relationships = properties.map((part, index) =>
+    `<Relationship Id="rId${index + 2}" Type="${part.relationship}" Target="${part.path}"/>`
+  ).join('');
+  return xmlDocument(`<Relationships xmlns="${PACKAGE_REL_NS}"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>${relationships}</Relationships>`);
 }
 
-function createWorkbookXml(worksheets: readonly Worksheet[]): string {
+function createWorkbookXml(worksheets: readonly Worksheet[], active: Worksheet | undefined): string {
+  const index = active ? worksheets.indexOf(active) : -1;
+  const activeTab = index > 0 ? ` activeTab="${index}"` : '';
   const sheets = worksheets.map(worksheet => {
     const state = worksheet.state === 'visible' ? '' : ` state="${worksheet.state}"`;
     return `<sheet name="${escapeXmlAttribute(worksheet.name)}" sheetId="${worksheet.id}"${state} r:id="rId${worksheet.id}"/>`;
   }).join('');
-  return xmlDocument(`<workbook xmlns="${MAIN_NS}" xmlns:r="${REL_NS}"><bookViews><workbookView/></bookViews><sheets>${sheets}</sheets><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>`);
+  return xmlDocument(`<workbook xmlns="${MAIN_NS}" xmlns:r="${REL_NS}"><bookViews><workbookView${activeTab}/></bookViews><sheets>${sheets}</sheets><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>`);
 }
 
 function createWorkbookRelationships(worksheetCount: number): string {
@@ -132,7 +184,8 @@ function collectStyles(worksheets: readonly Worksheet[]): StyleRegistry {
     for (const rule of worksheet.conditionalFormatting) styles.registerDifferential(rule.style);
     worksheet.eachRow(row => {
       styles.register(row.style);
-      row.eachCell(cell => styles.register(cell.style));
+      // Register the same combined style used by serializeCell before styles.xml is written.
+      row.eachCell(cell => styles.register(effectiveCellStyle(cell.style, row.style)));
     }, true);
   }
   return styles;
@@ -162,7 +215,9 @@ async function createWorksheetPart(worksheet: Worksheet, styles: StyleRegistry):
   const cols = worksheet.columnsList.length > 0
     ? `<cols>${worksheet.columnsList.map(column => {
       const styleId = styles.register(column.style);
-      const width = column.width > 0 ? ` width="${formatNumber(column.width)}" customWidth="1"` : '';
+      // Excel treats a col record without a width as zero-width.
+      const customWidth = column.hasCustomWidth || worksheet.defaultColumnWidth === undefined ? ' customWidth="1"' : '';
+      const width = column.width > 0 ? ` width="${formatNumber(column.width)}"${customWidth}` : '';
       const hidden = column.hidden ? ' hidden="1"' : '';
       const style = styleId > 0 ? ` style="${styleId}"` : '';
       return `<col min="${column.number}" max="${column.number}"${width}${hidden}${style}/>`;
@@ -196,8 +251,15 @@ async function createWorksheetPart(worksheet: Worksheet, styles: StyleRegistry):
     legacyDrawing = `<legacyDrawing r:id="${vmlRelationshipId}"/>`;
     relationships.push({ id: `rId${relationships.length + 1}`, target: `../comments${worksheet.id}.xml`, type: `${REL_NS}/comments` });
   }
+  const color = worksheet.tabColor;
+  const sheetPr = color ? `<sheetPr>${colorXml('tabColor', color)}</sheetPr>` : '';
   const sheetViews = createSheetViews(worksheet);
-  const xml = xmlDocument(`<worksheet xmlns="${MAIN_NS}" xmlns:r="${REL_NS}">${sheetViews}<sheetFormatPr defaultRowHeight="${formatNumber(worksheet.defaultRowHeight)}"/>${cols}${sheetData}${protection}${autoFilter}${mergeCells}${conditionalFormatting}${dataValidations}${hyperlinkPart}${drawingXmlRef}${legacyDrawing}${tablePartsXml}</worksheet>`);
+  const height = worksheet.defaultRowHeight;
+  const customHeight = height === DEFAULT_ROW_HEIGHT ? '' : ' customHeight="1"';
+  const zeroHeight = height === 0 ? ' zeroHeight="1"' : '';
+  const defaultWidth = worksheet.defaultColumnWidth === undefined ? '' : ` defaultColWidth="${formatNumber(worksheet.defaultColumnWidth)}"`;
+  const sheetFormat = `<sheetFormatPr${defaultWidth} defaultRowHeight="${formatNumber(height)}"${customHeight}${zeroHeight}/>`;
+  const xml = xmlDocument(`<worksheet xmlns="${MAIN_NS}" xmlns:r="${REL_NS}">${sheetPr}${sheetViews}${sheetFormat}${cols}${sheetData}${protection}${autoFilter}${mergeCells}${conditionalFormatting}${dataValidations}${hyperlinkPart}${drawingXmlRef}${legacyDrawing}${tablePartsXml}</worksheet>`);
   const rels = relationships.length > 0
     ? xmlDocument(`<Relationships xmlns="${PACKAGE_REL_NS}">${relationships.map(item => `<Relationship Id="${item.id}" Type="${item.type}" Target="${escapeXmlAttribute(item.target)}"${item.targetMode ? ` TargetMode="${item.targetMode}"` : ''}/>`).join('')}</Relationships>`)
     : undefined;
@@ -326,11 +388,22 @@ function serializeCell(cell: Cell, styleId: number, relationships: WorksheetRela
   if (value instanceof Date) return `<c r="${cell.address}"${style}><v>${formatNumber(dateToExcelSerial(value))}</v></c>`;
   if (isFormula(value)) return serializeFormula(cell, value, style);
   if (isHyperlink(value)) {
-    const relationshipId = `rId${relationships.length + 1}`;
-    relationships.push({ id: relationshipId, target: value.hyperlink, type: `${REL_NS}/hyperlink`, targetMode: 'External' });
-    const tooltip = value.tooltip ? ` tooltip="${escapeXmlAttribute(value.tooltip)}"` : '';
-    hyperlinks.push(`<hyperlink ref="${cell.address}" r:id="${relationshipId}"${tooltip}/>`);
-    return inlineStringCell(cell, value.text, style);
+    const { hyperlink, text, tooltip } = value;
+    if (typeof text !== 'string' || typeof hyperlink !== 'string' || !hyperlink.replace(/^#/, '').trim() ||
+        (tooltip !== undefined && typeof tooltip !== 'string')) {
+      throw new ValidationError(`Invalid hyperlink in cell ${cell.address}.`);
+    }
+    let destination: string;
+    if (hyperlink.startsWith('#')) {
+      destination = `location="${escapeXmlAttribute(hyperlink.slice(1))}"`;
+    } else {
+      const id = `rId${relationships.length + 1}`;
+      relationships.push({ id, target: hyperlink, type: `${REL_NS}/hyperlink`, targetMode: 'External' });
+      destination = `r:id="${id}"`;
+    }
+    const tip = tooltip === undefined ? '' : ` tooltip="${escapeXmlAttribute(tooltip)}"`;
+    hyperlinks.push(`<hyperlink ref="${cell.address}" ${destination}${tip}/>`);
+    return inlineStringCell(cell, text, style);
   }
   if (isRichText(value)) {
     const runs = value.richText.map(run => `<r>${run.font ? serializeRichTextFont(run.font) : ''}<t${preserveSpace(run.text)}>${escapeXmlText(run.text)}</t></r>`).join('');
@@ -375,22 +448,22 @@ function serializeRichTextFont(font: CellFont): string {
 }
 
 function createSheetViews(worksheet: Worksheet): string {
-  const freeze = worksheet.freezePanes;
-  if (!freeze) return '<sheetViews><sheetView workbookViewId="0"/></sheetViews>';
-  const rows = freeze.rows ?? 0;
-  const columns = freeze.columns ?? 0;
+  const gridLines = worksheet.showGridLines ? '' : ' showGridLines="0"';
+  const zoom = worksheet.zoomScale === 100 ? '' : ` zoomScale="${worksheet.zoomScale}"`;
+  const rows = worksheet.freezePanes?.rows ?? 0;
+  const columns = worksheet.freezePanes?.columns ?? 0;
   if (!Number.isInteger(rows) || rows < 0 || rows > 1_048_575) {
     throw new ValidationError('Frozen row count must be an integer from 0 to 1048575.');
   }
   if (!Number.isInteger(columns) || columns < 0 || columns > 16_383) {
     throw new ValidationError('Frozen column count must be an integer from 0 to 16383.');
   }
-  if (rows === 0 && columns === 0) return '<sheetViews><sheetView workbookViewId="0"/></sheetViews>';
+  if (rows === 0 && columns === 0) return `<sheetViews><sheetView workbookViewId="0"${gridLines}${zoom}/></sheetViews>`;
   const paneName = rows > 0 && columns > 0 ? 'bottomRight' : rows > 0 ? 'bottomLeft' : 'topRight';
   const topLeft = cellAddress(rows + 1, columns + 1);
   const xSplit = columns > 0 ? ` xSplit="${columns}"` : '';
   const ySplit = rows > 0 ? ` ySplit="${rows}"` : '';
-  return `<sheetViews><sheetView workbookViewId="0"><pane${xSplit}${ySplit} topLeftCell="${topLeft}" activePane="${paneName}" state="frozen"/><selection pane="${paneName}" activeCell="${topLeft}" sqref="${topLeft}"/></sheetView></sheetViews>`;
+  return `<sheetViews><sheetView workbookViewId="0"${gridLines}${zoom}><pane${xSplit}${ySplit} topLeftCell="${topLeft}" activePane="${paneName}" state="frozen"/><selection pane="${paneName}" activeCell="${topLeft}" sqref="${topLeft}"/></sheetView></sheetViews>`;
 }
 
 function serializeDataValidations(validations: Map<string, DataValidation>): string {

@@ -1,10 +1,12 @@
 import { ValidationError } from '../errors.js';
-import type { WorksheetOptions } from '../types.js';
+import type { WorkbookProperties, WorksheetOptions } from '../types.js';
 import { XlsxWriter } from '../io/xlsx-writer.js';
 import { Worksheet } from './worksheet.js';
 
 export class Workbook {
   private readonly worksheetList: Worksheet[] = [];
+  private selectedWorksheet: Worksheet | undefined;
+  properties: WorkbookProperties = {};
   readonly xlsx = new XlsxWriter(this);
 
   addWorksheet(name: string, options: WorksheetOptions = {}): Worksheet {
@@ -21,6 +23,25 @@ export class Workbook {
   getWorksheet(idOrName: number | string): Worksheet | undefined {
     if (typeof idOrName === 'number') return this.worksheetList.find(worksheet => worksheet.id === idOrName);
     return this.worksheetList.find(worksheet => worksheet.name.toLocaleLowerCase() === idOrName.toLocaleLowerCase());
+  }
+
+  /** Sheet displayed on open, defaulting to the first visible worksheet. */
+  get activeWorksheet(): Worksheet | undefined {
+    return this.selectedWorksheet?.state === 'visible'
+      ? this.selectedWorksheet
+      : this.worksheetList.find(sheet => sheet.state === 'visible');
+  }
+
+  set activeWorksheet(value: Worksheet | string | number | undefined) {
+    if (value === undefined) {
+      this.selectedWorksheet = undefined;
+      return;
+    }
+    const sheet = typeof value === 'string' || typeof value === 'number' ? this.getWorksheet(value) : value;
+    if (!sheet || !this.worksheetList.includes(sheet) || sheet.state !== 'visible') {
+      throw new ValidationError('Active worksheet must be a visible sheet in this workbook.');
+    }
+    this.selectedWorksheet = sheet;
   }
 
   nextTableId(): number {
@@ -40,9 +61,13 @@ export class Workbook {
   }
 
   replaceWith(source: Workbook): void {
+    this.properties = structuredClone(source.properties);
+    this.selectedWorksheet = undefined;
     this.worksheetList.length = 0;
     source.worksheets.forEach((worksheet, index) => {
-      this.worksheetList.push(worksheet.cloneTo(this, index + 1));
+      const clone = worksheet.cloneTo(this, index + 1);
+      this.worksheetList.push(clone);
+      if (worksheet === source.selectedWorksheet) this.selectedWorksheet = clone;
     });
   }
 

@@ -4,7 +4,7 @@ import { InvalidWorkbookError, ResourceLimitError, UnsupportedFeatureError } fro
 import type { ArchiveLimits } from '../security/archive-policy.js';
 import { assertInputSize, DEFAULT_ARCHIVE_LIMITS, validateArchiveEntryName } from '../security/archive-policy.js';
 import { assertSafeXlsxEntries } from '../security/xlsx-archive-guard.js';
-import type { CellStyle, CellValue, ConditionalFormattingOperator, DataValidation, DataValidationOperator, FormulaValue, FreezePanes, ImageExtension, RichTextValue, WorksheetProtectionOptions } from '../types.js';
+import type { CellStyle, CellValue, ConditionalFormattingOperator, DataValidation, DataValidationOperator, FormulaValue, FreezePanes, HyperlinkValue, ImageExtension, RichTextValue, WorksheetProtectionOptions } from '../types.js';
 import { Workbook } from '../model/workbook.js';
 import { columnNumberToLetters } from '../model/cell.js';
 import { child, descendants, localNameOf, parseSafeXml, textContent, type XmlNode } from './safe-xml.js';
@@ -85,6 +85,7 @@ export class XlsxReader {
         : undefined;
       const styleTable = stylesXml ? parseStyleTable(stylesXml) : { styles: [{}], dateStyles: [false], differentialStyles: [] };
       const workbook = new Workbook();
+      await readProperties(workbook, fileMap, limits.maxEntryUncompressedBytes);
       const context: SheetLoadContext = { limits, sharedStrings, styleTable, files: fileMap, cellCount: 0, workbookTableIds: new Set(), imageBytes: 0 };
 
       for (const sheetNode of sheetElements) {
@@ -98,12 +99,63 @@ export class XlsxReader {
         const worksheet = workbook.addWorksheet(name, { state: parseSheetState(sheetNode.attributes.state) });
         await loadWorksheet(sheetXml, sheetPath, worksheet, context);
       }
+      const views = child(workbookXml, 'bookViews');
+      const activeTab = views && child(views, 'workbookView')?.attributes.activeTab;
+      if (activeTab !== undefined) {
+        if (!/^\+?\d+$/.test(activeTab.trim())) throw new InvalidWorkbookError('Invalid activeTab in workbook XML.');
+        const sheet = workbook.worksheets[parseIndex(activeTab, sheetElements.length, 'activeTab')];
+        // A saved first-visible tab is indistinguishable from the automatic fallback.
+        if (sheet?.state === 'visible' && sheet !== workbook.activeWorksheet) workbook.activeWorksheet = sheet;
+      }
       return workbook;
     } catch (error) {
       if (error instanceof InvalidWorkbookError || error instanceof ResourceLimitError || error instanceof UnsupportedFeatureError) throw error;
       throw new InvalidWorkbookError('The XLSX archive is malformed or could not be read.', { cause: error });
     } finally {
       await reader.close();
+    }
+  }
+}
+
+async function readProperties(workbook: Workbook, files: Map<string, FileEntry>, maxBytes: number): Promise<void> {
+  if (!files.has('_rels/.rels')) return;
+  const relationships = parseRelationships(await readXml(files, '_rels/.rels', maxBytes));
+  const seen = new Set<string>();
+  for (const { type, target, targetMode } of relationships.values()) {
+    const core = type.endsWith('/metadata/core-properties');
+    if (!core && !type.endsWith('/extended-properties')) continue;
+    const rootName = core ? 'coreProperties' : 'Properties';
+    if (seen.has(rootName) || (targetMode && targetMode !== 'Internal')) {
+      throw new InvalidWorkbookError(`Invalid ${rootName} relationship.`);
+    }
+    seen.add(rootName);
+    const root = await readXml(files, resolveRelationshipTarget('', target), maxBytes);
+    if (localNameOf(root.name) !== rootName) throw new InvalidWorkbookError(`Invalid ${rootName} part.`);
+    function value(name: string): string | undefined {
+      const nodes = root.children.filter(node => localNameOf(node.name) === name);
+      if (nodes.length > 1 || nodes[0]?.children.length) throw new InvalidWorkbookError(`Invalid workbook property: ${name}.`);
+      return nodes[0]?.text;
+    }
+    if (!core) {
+      const company = value('Company');
+      if (company !== undefined) workbook.properties.company = company;
+      continue;
+    }
+    for (const key of ['creator', 'title', 'subject', 'description', 'lastModifiedBy', 'keywords', 'category'] as const) {
+      const text = value(key);
+      if (text !== undefined) workbook.properties[key] = text;
+    }
+    for (const key of ['created', 'modified'] as const) {
+      const text = value(key)?.trim();
+      if (text === undefined) continue;
+      const date = new Date(text);
+      // Date alone normalizes impossible calendar dates and accepts local times.
+      if (!/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(text) ||
+          !Number.isFinite(date.getTime()) || date.getUTCFullYear() < 1 || date.getUTCFullYear() > 9999 ||
+          new Date(text.slice(0, 10)).toISOString().slice(0, 10) !== text.slice(0, 10)) {
+        throw new InvalidWorkbookError(`Invalid workbook date: ${key}.`);
+      }
+      workbook.properties[key] = date;
     }
   }
 }
@@ -135,8 +187,29 @@ async function loadWorksheet(root: XmlNode, sheetPath: string, worksheet: Return
   const unsupported = new Set(['oleObjects', 'controls', 'pivotTableParts', 'extLst']);
   const unsupportedNode = root.children.find(node => unsupported.has(localNameOf(node.name)));
   if (unsupportedNode) throw new UnsupportedFeatureError(`Worksheet feature ${localNameOf(unsupportedNode.name)} is not supported yet.`);
+  const sheetPr = child(root, 'sheetPr');
+  const tabColor = sheetPr && child(sheetPr, 'tabColor');
+  if (tabColor) {
+    const { theme, indexed, tint } = tabColor.attributes;
+    if ([theme, indexed].some(value => value !== undefined && !/^\d+$/.test(value)) || tint?.trim() === '') {
+      throw new InvalidWorkbookError('Invalid worksheet tab color.');
+    }
+    worksheet.tabColor = {
+      ...parseColor(tabColor),
+      ...(boolAttribute(tabColor, 'auto') ? { auto: true } : {}),
+      ...(tint !== undefined ? { tint: finiteNumber(tint, 'tab color tint') } : {}),
+    };
+  }
   const sheetFormat = child(root, 'sheetFormatPr');
-  if (sheetFormat?.attributes.defaultRowHeight) worksheet.defaultRowHeight = finiteNumber(sheetFormat.attributes.defaultRowHeight, 'defaultRowHeight');
+  for (const attribute of ['defaultRowHeight', 'defaultColWidth'] as const) {
+    const value = sheetFormat?.attributes[attribute];
+    if (value === undefined) continue;
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim())) {
+      throw new InvalidWorkbookError(`Invalid ${attribute} in worksheet XML.`);
+    }
+    if (attribute === 'defaultRowHeight') worksheet.defaultRowHeight = finiteNumber(value, attribute);
+    else worksheet.defaultColumnWidth = finiteNumber(value, attribute);
+  }
 
   const columnNodes = child(root, 'cols')?.children.filter(node => localNameOf(node.name) === 'col') ?? [];
   let expandedColumns = 0;
@@ -145,9 +218,11 @@ async function loadWorksheet(root: XmlNode, sheetPath: string, worksheet: Return
     const max = parseIntegerAttribute(col, 'max', min, 16_384);
     expandedColumns += max - min + 1;
     if (expandedColumns > 16_384) throw new ResourceLimitError('Worksheet column definitions exceed the supported column budget.');
+    const width = col.attributes.width === undefined ? undefined : finiteNumber(col.attributes.width, 'column width');
+    const inherited = width !== undefined && width === worksheet.defaultColumnWidth && !boolAttribute(col, 'customWidth');
     for (let column = min; column <= max; column += 1) {
       const model = worksheet.getColumn(column);
-      if (col.attributes.width !== undefined) model.width = finiteNumber(col.attributes.width, 'column width');
+      if (width !== undefined && !inherited) model.width = width;
       model.hidden = col.attributes.hidden === '1' || col.attributes.hidden === 'true';
       const styleIndex = col.attributes.style === undefined ? 0 : parseIndex(col.attributes.style, context.styleTable.styles.length, 'column style');
       applyStyle(model.style, context.styleTable.styles[styleIndex]!);
@@ -155,22 +230,27 @@ async function loadWorksheet(root: XmlNode, sheetPath: string, worksheet: Return
   }
 
   const sheetRelationships = await readOptionalRelationships(context.files, relationshipPartPath(sheetPath), context.limits.maxEntryUncompressedBytes);
-  const hyperlinkByCell = new Map<string, { target: string; tooltip?: string }>();
+  const hyperlinkByCell = new Map<string, HyperlinkValue>();
   for (const hyperlink of child(root, 'hyperlinks')?.children ?? []) {
     if (localNameOf(hyperlink.name) !== 'hyperlink') continue;
-    const address = hyperlink.attributes.ref;
-    const relationshipId = hyperlink.attributes['r:id'];
-    const relationship = relationshipId ? sheetRelationships.get(relationshipId) : undefined;
-    if (hyperlink.attributes.location && !relationshipId) {
-      throw new UnsupportedFeatureError('Internal worksheet hyperlinks are not supported yet.');
+    const { ref, location, display, tooltip, 'r:id': id } = hyperlink.attributes;
+    if (!ref) throw new InvalidWorkbookError('Hyperlink is missing its cell reference.');
+    const { row, column } = parseCellAddress(ref);
+    const address = `${columnNumberToLetters(column)}${row}`;
+    if (hyperlinkByCell.has(address)) throw new InvalidWorkbookError(`Duplicate hyperlink at ${address}.`);
+    let target: string;
+    if (id !== undefined) {
+      const relationship = sheetRelationships.get(id);
+      if (!relationship || !relationship.type.endsWith('/hyperlink') || relationship.targetMode !== 'External') {
+        throw new InvalidWorkbookError(`Invalid hyperlink relationship: ${id}.`);
+      }
+      // Excel can store a URL fragment separately from the external address.
+      target = relationship.target + (location ? `#${location}` : '');
+    } else {
+      if (!location?.trim()) throw new InvalidWorkbookError(`Hyperlink at ${ref} is missing its destination.`);
+      target = `#${location}`;
     }
-    if (relationshipId && !relationship) throw new InvalidWorkbookError(`Hyperlink relationship is missing: ${relationshipId}.`);
-    if (relationship && relationship.targetMode !== 'External') {
-      throw new UnsupportedFeatureError('Internal worksheet hyperlinks are not supported yet.');
-    }
-    if (address && relationship?.targetMode === 'External') {
-      hyperlinkByCell.set(address, { target: relationship.target, ...(hyperlink.attributes.tooltip ? { tooltip: hyperlink.attributes.tooltip } : {}) });
-    }
+    hyperlinkByCell.set(address, { text: display ?? target, hyperlink: target, ...(tooltip !== undefined ? { tooltip } : {}) });
   }
 
   const sheetData = child(root, 'sheetData');
@@ -197,13 +277,30 @@ async function loadWorksheet(root: XmlNode, sheetPath: string, worksheet: Return
       if (value !== undefined) cell.value = value;
       const hyperlink = hyperlinkByCell.get(cell.address);
       if (hyperlink) {
-        const text = typeof cell.value === 'string' ? cell.value : cell.text;
-        cell.value = { text, hyperlink: hyperlink.target, ...(hyperlink.tooltip ? { tooltip: hyperlink.tooltip } : {}) };
+        if (cell.value !== null) hyperlink.text = cell.text;
+        cell.value = hyperlink;
+        hyperlinkByCell.delete(cell.address);
       }
     }
   }
 
+  // Some producers store only the hyperlink's display attribute, without a cell record.
+  for (const [address, hyperlink] of hyperlinkByCell) {
+    const { row, column } = parseCellAddress(address);
+    if (row > context.limits.maxRows || ++context.cellCount > context.limits.maxCells) {
+      throw new ResourceLimitError('Hyperlink exceeds worksheet row or workbook cell limits.');
+    }
+    worksheet.getCell(row, column).value = hyperlink;
+  }
+
   const view = child(child(root, 'sheetViews') ?? root, 'sheetView');
+  if (view) {
+    worksheet.showGridLines = boolAttribute(view, 'showGridLines') ?? true;
+    if (view.attributes.zoomScale !== undefined) {
+      if (!/^\+?\d+$/.test(view.attributes.zoomScale.trim())) throw new InvalidWorkbookError('Invalid zoomScale in worksheet XML.');
+      worksheet.zoomScale = parseIntegerAttribute(view, 'zoomScale', 10, 400);
+    }
+  }
   const pane = view ? child(view, 'pane') : undefined;
   if (pane) worksheet.freezePanes = parseFreezePanes(pane);
 
@@ -621,7 +718,10 @@ function parseAlignment(node: XmlNode): NonNullable<CellStyle['alignment']> {
     const rotation = parseIntegerAttribute(node, 'textRotation', 0, 180);
     result.textRotation = rotation > 90 ? 90 - rotation : rotation;
   }
-  if (node.attributes.indent !== undefined) result.indent = parseIntegerAttribute(node, 'indent', 0, 250);
+  if (node.attributes.indent !== undefined) {
+    if (!/^\+?\d+$/.test(node.attributes.indent.trim())) throw new InvalidWorkbookError('Invalid alignment indent in styles XML.');
+    result.indent = parseIntegerAttribute(node, 'indent', 0, 250);
+  }
   return result;
 }
 

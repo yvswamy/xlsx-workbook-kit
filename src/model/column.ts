@@ -3,11 +3,23 @@ import type { CellAlignment, CellBorder, CellFill, CellFont, CellStyle } from '.
 
 export class Column {
   key?: string;
-  width = 9;
+  private explicitWidth: number | undefined;
   hidden = false;
   style: CellStyle = {};
 
-  constructor(readonly number: number) {}
+  constructor(readonly number: number, private readonly defaultWidth?: () => number | undefined) {}
+
+  get width(): number {
+    return this.explicitWidth ?? this.defaultWidth?.() ?? 9;
+  }
+
+  set width(value: number) {
+    this.explicitWidth = value;
+  }
+
+  get hasCustomWidth(): boolean {
+    return this.explicitWidth !== undefined;
+  }
 
   get letter(): string {
     return columnNumberToLetters(this.number);

@@ -83,7 +83,62 @@ console.log(workbook.getWorksheet(1) === summary); // true
 
 Worksheet names are checked for empty names, duplicates, reserved characters, Excel's 31-character limit, and the reserved name `History`. A worksheet can be renamed through its `name` property.
 
+### Active worksheet
+
+Choose the sheet Excel displays when the workbook opens. Assign a worksheet from this workbook, its name, or its one-based ID. Reading `activeWorksheet` returns the worksheet object or `undefined` if no sheet is visible.
+
+```js
+workbook.activeWorksheet = details;
+console.log(workbook.activeWorksheet.name); // Details
+
+workbook.activeWorksheet = 'Summary';
+workbook.activeWorksheet = details.id;
+workbook.activeWorksheet = undefined; // Use the first visible sheet
+```
+
+Selecting a missing, hidden, very hidden, or foreign sheet throws `ValidationError`. If you hide the selected sheet, the first visible sheet takes its place while the selection is hidden. On import, a saved selection matching the first visible sheet uses the automatic fallback. Excel stores only the tab position, so the file cannot distinguish those choices.
+
+### Workbook properties
+
+Set document metadata through `workbook.properties`. The exported `WorkbookProperties` type makes every field optional. Use `creator` for the author.
+
+```js
+workbook.properties = {
+  creator: 'Reporting Service',
+  lastModifiedBy: 'Finance',
+  title: 'Monthly report',
+  subject: 'Operations',
+  description: 'Sales by region',
+  keywords: 'sales, regions',
+  category: 'Reports',
+  company: 'Example Company',
+  created: new Date('2026-12-01T00:00:00Z'),
+  modified: new Date('2026-12-17T00:00:00Z'),
+};
+```
+
+Both `XlsxReader.readBuffer()` and `workbook.xlsx.load()` restore these fields. Loading replaces previous properties. Use strings for text and valid JavaScript `Date` objects for timestamps (UTC years 0001–9999). The writer uses UTC ISO timestamps and preserves empty strings. It omits unset fields and adds no property parts for an empty object. Invalid text, XML characters or dates cause a `ValidationError` when writing. Custom properties are not preserved.
+
 ## Columns, rows, and cells
+
+Set `defaultRowHeight` in points when creating a worksheet or assign it later. The default is 15. Fractional heights are supported. Values outside 0–409.5 or non-finite numbers throw `ValidationError`.
+
+```js
+const ledger = workbook.addWorksheet('Ledger', { defaultRowHeight: 22.5 });
+ledger.defaultRowHeight = 18;
+```
+
+This setting applies to the whole worksheet. Excel treats zero as a hidden default for unused rows. Rows with data can remain visible. Individual row height overrides are not supported.
+
+Set `defaultColumnWidth` for columns without an explicit width. Changing the default updates existing inherited columns and applies to new columns. Assign `undefined` to restore the original behavior, where modeled columns default to 9 and Excel chooses the width for untouched columns.
+
+```js
+const inventory = workbook.addWorksheet('Inventory', { defaultColumnWidth: 18.5 });
+inventory.columns = [{ header: 'Item' }, { header: 'Quantity', width: 12 }];
+inventory.defaultColumnWidth = 20; // Item becomes 20. Quantity stays at 12.
+```
+
+Use a finite number greater than 0 and less than 256. The value uses the same XLSX width units as `column.width`. Excel includes padding in stored widths, so the number in its width dialog may differ. Use `column.hidden` to hide a column.
 
 Set column definitions to create headers, keys, widths, hidden columns, and column-level styles. Keyed rows map object properties to the matching column keys:
 
@@ -150,6 +205,23 @@ The `CellValue` type supports:
 
 Formulas are stored in the workbook; the package does not calculate them. A cached `result` is optional. Shared and array formulas are not supported.
 
+### Cell hyperlinks
+
+Use the existing `HyperlinkValue` object for web, email and internal links. The `text` field supplies the cell label and `tooltip` is optional.
+
+```js
+worksheet.getCell(2, 1).value = { text: 'Docs', hyperlink: 'https://example.com/docs#intro' };
+worksheet.getCell(3, 1).value = { text: 'Email', hyperlink: 'mailto:team@example.com' };
+worksheet.getCell(4, 1).value = {
+  text: 'See details',
+  hyperlink: "#'Sales Report'!B2",
+  tooltip: 'Jump to sales',
+};
+worksheet.getCell(5, 1).value = { text: 'Back to top', hyperlink: '#A1' };
+```
+
+A leading `#` marks an Excel location within the workbook. Quote sheet names containing spaces and double embedded apostrophes, as in `#'O''Brien'!A1`. A fragment following a web address stays part of that address. The package stores destinations as supplied. It does not open links, check whether a destination exists, or update references when a sheet is renamed.
+
 ## Styles and formatting
 
 Styles can be assigned to columns, rows, or cells. Supported style properties are:
@@ -181,6 +253,20 @@ worksheet.getCell(2, 4).border = {
   bottom: { style: 'thin', color: { argb: 'FF1F4E78' } },
 };
 ```
+
+### Cell indentation
+
+Set `alignment.indent` to a whole number from 0 to 250. Use 0 to remove indentation. Invalid levels cause `writeBuffer()` to throw `ValidationError`.
+
+```js
+const item = worksheet.getCell(2, 2);
+item.alignment = { horizontal: 'left', indent: 2, wrapText: true };
+
+// Change the indent while keeping the other alignment settings.
+item.alignment = { ...item.alignment, indent: 1 };
+```
+
+Indentation changes how Excel displays the cell and leaves its value unchanged.
 
 Add formula-based or cell-value conditional formatting with font, fill, and border differential styles:
 
@@ -309,6 +395,20 @@ For `between` and `notBetween`, provide two formula values. Other operators take
 
 ## Worksheet views, visibility, and protection
 
+Set the initial on-screen zoom for each worksheet with `zoomScale`. Use a whole percentage from 10 to 400. The default is 100. Invalid values throw `ValidationError`. Zoom works with hidden gridlines and frozen panes and does not control print scaling.
+
+```js
+const summarySheet = workbook.addWorksheet('Overview', { zoomScale: 125 });
+summarySheet.zoomScale = 90; // Open this sheet at 90%
+```
+
+Gridlines are visible by default. Set `showGridLines` when adding a worksheet or change it later. This boolean controls the on-screen gridlines for that sheet, including when panes are frozen. Cell borders and printed gridlines are separate settings.
+
+```js
+const dashboard = workbook.addWorksheet('Dashboard', { showGridLines: false });
+dashboard.showGridLines = true; // Show gridlines again
+```
+
 Freeze header rows and key columns with `freezePanes`. The values are the number of leading rows and columns to keep visible:
 
 ```js
@@ -317,9 +417,14 @@ worksheet.freezePanes = { rows: 1 };
 worksheet.freezePanes = { rows: 1, columns: 1 };
 ```
 
-Worksheets may be visible, hidden, or very hidden. Columns may be hidden as shown in the column example.
+Set `state` when adding a worksheet or change `worksheet.state` later. The default is `'visible'`. Excel lists `'hidden'` sheets in its Unhide dialog and excludes `'veryHidden'` sheets. Invalid states throw `ValidationError`.
+
+Keep at least one sheet visible. By default, the writer selects the first visible tab so Excel preserves the hidden sheets. The writer still accepts all-hidden workbooks for compatibility, but Excel may make a sheet visible when opening them.
 
 ```js
+const archive = workbook.addWorksheet('Archive', { state: 'hidden' });
+archive.state = 'visible'; // Show the tab again.
+
 const options = workbook.addWorksheet('Options', { state: 'veryHidden' });
 options.columns = [{ header: 'Status' }];
 options.addRow(['Ready']);
@@ -332,6 +437,21 @@ worksheet.unprotect();
 ```
 
 Worksheet protection and hidden states are Excel usability features, not encryption or confidentiality controls. Do not store secrets in hidden sheets. Password protection uses Web Crypto when generating a password hash; provide a runtime with `crypto.subtle`.
+
+### Sheet tab colors
+
+Set `tabColor` when creating a worksheet or assign a new color later. Read it through `worksheet.tabColor`. The default is `null`.
+
+```js
+const report = workbook.addWorksheet('Report', { tabColor: { argb: 'FF4472C4' } });
+report.tabColor = { theme: 4, tint: 0.25 }; // Lighter theme shade
+report.tabColor = { indexed: 10 };         // Palette color
+report.tabColor = null;                    // Clear the color
+```
+
+The exported `WorksheetTabColor` type accepts one color source. Use eight hexadecimal ARGB digits without `#`, a theme index (0–11), a palette index (0–65), or `{ auto: true }`. An optional `tint` ranges from -1 to 1. Invalid assignments throw `ValidationError`. Replace the whole color object to change it.
+
+Use ARGB for a fixed color. Theme and indexed colors depend on the workbook theme and palette. Excel may round tints and save automatic color as the default.
 
 ## Writing XLSX files
 
@@ -475,9 +595,9 @@ The package entry point can be bundled for browser use. Browser compatibility de
 
 | Area | Supported now | Not currently supported |
 | --- | --- | --- |
-| Workbook and sheets | Create workbook/sheets, rename and look up sheets, visible/hidden/very-hidden state, freeze panes | Workbook properties, zoom, sheet removal, page setup, headers/footers |
-| Rows and columns | Keyed or positional `addRow`, sparse cell access, iteration, column keys/width/hidden/style, merged ranges | Insert/delete/splice rows, outline/group features |
-| Cell values | String, number, boolean, date, null, formula with cached result, external hyperlink, rich text, Excel error | Formula calculation, shared/array formulas, internal hyperlinks |
+| Workbook and sheets | Create workbook/sheets, rename and look up sheets, select the active worksheet, visible/hidden/very-hidden state, freeze panes, gridline visibility, worksheet zoom, workbook properties, sheet tab colors | Sheet removal, page setup, headers/footers |
+| Rows and columns | Keyed or positional `addRow`, sparse cell access, iteration, column keys/width/hidden/style, default row height and column width, merged ranges | Individual row heights, insert/delete/splice rows, outline/group features |
+| Cell values | String, number, boolean, date, null, formula with cached result, web, email and internal hyperlinks, rich text, Excel error | Formula calculation, shared/array formulas |
 | Formatting | Font, pattern fill, number format, alignment, cell borders, cell locked/hidden flags, formula and cell-value conditional formatting with font/fill/border | Color scales, data bars, icon sets, other rule types, differential alignment/number formats, full theme/style feature set |
 | Worksheet behavior | AutoFilter range, tables with header columns and style settings, embedded PNG/JPEG images, traditional cell notes, list/whole/decimal/date/text-length validation, protection, frozen panes, merged ranges, hidden columns/sheets | Charts, shapes, threaded comments, pivots, table totals/calculated columns, slicers, custom-formula validation |
 | File formats | XLSX buffer writing and bounded XLSX reading | XLS, CSV, streaming reader/writer, JSON serialization |

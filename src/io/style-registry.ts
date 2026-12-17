@@ -1,5 +1,5 @@
 import { ValidationError } from '../errors.js';
-import type { CellStyle } from '../types.js';
+import type { CellStyle, WorksheetTabColor } from '../types.js';
 
 interface StyleRecord {
   style: CellStyle;
@@ -132,7 +132,13 @@ function normalizeStyle(style: CellStyle | undefined): CellStyle {
     normalized.fill = { ...style.fill };
   }
   if (style?.numFmt) normalized.numFmt = style.numFmt;
-  if (style?.alignment && Object.keys(style.alignment).length) normalized.alignment = { ...style.alignment };
+  if (style?.alignment && Object.keys(style.alignment).length) {
+    normalized.alignment = { ...style.alignment };
+    const { indent } = normalized.alignment;
+    if (indent !== undefined && (!Number.isInteger(indent) || indent < 0 || indent > 250)) {
+      throw new ValidationError('Alignment indent must be an integer from 0 to 250.');
+    }
+  }
   if (style?.border && Object.keys(style.border).length) normalized.border = structuredClone(style.border);
   if (style?.protection && (style.protection.locked === false || style.protection.hidden === true)) {
     normalized.protection = { ...style.protection };
@@ -179,11 +185,13 @@ function fillXml(fill: NonNullable<CellStyle['fill']>): string {
   return `<fill><patternFill patternType="${escapeAttribute(fill.pattern)}">${fill.fgColor ? colorXml('fgColor', fill.fgColor) : ''}${fill.bgColor ? colorXml('bgColor', fill.bgColor) : ''}</patternFill></fill>`;
 }
 
-function colorXml(tag: string, color: { argb?: string; theme?: number; indexed?: number }): string {
+export function colorXml(tag: string, color: WorksheetTabColor): string {
   const attrs = color.argb !== undefined ? ` rgb="${escapeAttribute(color.argb)}"`
     : color.theme !== undefined ? ` theme="${color.theme}"`
       : color.indexed !== undefined ? ` indexed="${color.indexed}"` : '';
-  return `<${tag}${attrs}/>`;
+  const auto = tag === 'tabColor' && color.auto ? ' auto="1"' : '';
+  const tint = tag === 'tabColor' && color.tint !== undefined ? ` tint="${color.tint}"` : '';
+  return `<${tag}${attrs}${auto}${tint}/>`;
 }
 
 function alignmentXml(alignment: NonNullable<CellStyle['alignment']>): string {

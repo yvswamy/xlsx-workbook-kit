@@ -1,3 +1,16 @@
+export interface WorkbookProperties {
+  creator?: string;
+  lastModifiedBy?: string;
+  title?: string;
+  subject?: string;
+  description?: string;
+  keywords?: string;
+  category?: string;
+  company?: string;
+  created?: Date;
+  modified?: Date;
+}
+
 export interface RichTextRun {
   text: string;
   font?: CellFont;
@@ -17,6 +30,7 @@ export interface FormulaValue {
 
 export interface HyperlinkValue {
   text: string;
+  /** External address, mailto: URI, or an Excel workbook location such as #Summary!A1. */
   hyperlink: string;
   tooltip?: string;
 }
@@ -57,6 +71,7 @@ export interface CellAlignment {
   vertical?: 'top' | 'middle' | 'bottom' | 'justify' | 'distributed';
   wrapText?: boolean;
   textRotation?: number;
+  /** Indentation level from 0 to 250. Use 0 to remove indentation. */
   indent?: number;
 }
 
@@ -216,9 +231,26 @@ export interface FreezePanes {
   columns?: number;
 }
 
+/** Specify one color source and an optional tint from -1 to 1. */
+export interface WorksheetTabColor {
+  argb?: string;
+  theme?: number;
+  indexed?: number;
+  auto?: true;
+  tint?: number;
+}
+
 export interface WorksheetOptions {
+  /** Initial worksheet zoom percentage, from 10 to 400. Defaults to 100. */
+  zoomScale?: number;
+  /** Show gridlines on screen. Defaults to true. */
+  showGridLines?: boolean;
+  tabColor?: WorksheetTabColor | null;
   state?: 'visible' | 'hidden' | 'veryHidden';
+  /** Worksheet default row height in points, from 0 to 409.5. Defaults to 15. */
   defaultRowHeight?: number;
+  /** Default XLSX column width for columns without an explicit width. */
+  defaultColumnWidth?: number;
 }
 
 export interface ColumnDefinition {

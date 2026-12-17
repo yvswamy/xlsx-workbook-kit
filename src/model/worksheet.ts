@@ -1,9 +1,11 @@
 import { ResourceLimitError, ValidationError } from '../errors.js';
-import type { AutoFilterRange, CellStyle, CellValue, ColumnDefinition, ConditionalFormattingOperator, ConditionalFormattingRule, DataValidation, FreezePanes, WorksheetImage, WorksheetImageOptions, WorksheetOptions, WorksheetProtectionOptions, WorksheetTable, WorksheetTableOptions } from '../types.js';
+import type { AutoFilterRange, CellStyle, CellValue, ColumnDefinition, ConditionalFormattingOperator, ConditionalFormattingRule, DataValidation, FreezePanes, WorksheetImage, WorksheetImageOptions, WorksheetOptions, WorksheetTabColor, WorksheetProtectionOptions, WorksheetTable, WorksheetTableOptions } from '../types.js';
 import { assertValidCellCoordinate, Cell, columnNumberToLetters } from './cell.js';
 import { Column } from './column.js';
 import { Row } from './row.js';
 import type { Workbook } from './workbook.js';
+
+export const DEFAULT_ROW_HEIGHT = 15;
 
 export class Worksheet {
   private readonly rows = new Map<number, Map<number, Cell>>();
@@ -11,7 +13,10 @@ export class Worksheet {
   private readonly _columns = new Map<number, Column>();
   private readonly columnKeys = new Map<string, number>();
   private _name: string;
-  private _state: 'visible' | 'hidden' | 'veryHidden';
+  private _state: 'visible' | 'hidden' | 'veryHidden' = 'visible';
+  private _zoomScale = 100;
+  private _showGridLines = true;
+  private _tabColor: WorksheetTabColor | null = null;
   autoFilter: AutoFilterRange | null = null;
   /** Cell ranges merged on this worksheet, such as `A1:C1`. */
   mergedCells: string[] = [];
@@ -21,7 +26,8 @@ export class Worksheet {
   protection: WorksheetProtectionOptions | null = null;
   dataValidations: Array<{ address: string; validation: DataValidation }> = [];
   freezePanes: FreezePanes | null = null;
-  defaultRowHeight = 15;
+  private _defaultRowHeight = DEFAULT_ROW_HEIGHT;
+  private _defaultColumnWidth: number | undefined;
 
   constructor(
     readonly workbook: Workbook,
@@ -30,8 +36,12 @@ export class Worksheet {
     options: WorksheetOptions = {}
   ) {
     this._name = name;
-    this._state = options.state ?? 'visible';
-    this.defaultRowHeight = options.defaultRowHeight ?? 15;
+    if (options.state !== undefined) this.state = options.state;
+    if (options.zoomScale !== undefined) this.zoomScale = options.zoomScale;
+    if (options.showGridLines !== undefined) this.showGridLines = options.showGridLines;
+    if (options.tabColor !== undefined) this.tabColor = options.tabColor;
+    this.defaultColumnWidth = options.defaultColumnWidth;
+    if (options.defaultRowHeight !== undefined) this.defaultRowHeight = options.defaultRowHeight;
   }
 
   get name(): string {
@@ -48,7 +58,76 @@ export class Worksheet {
   }
 
   set state(value: 'visible' | 'hidden' | 'veryHidden') {
+    if (value !== 'visible' && value !== 'hidden' && value !== 'veryHidden') {
+      throw new ValidationError('Worksheet state must be visible, hidden, or veryHidden.');
+    }
     this._state = value;
+  }
+
+  get defaultColumnWidth(): number | undefined {
+    return this._defaultColumnWidth;
+  }
+
+  set defaultColumnWidth(value: number | undefined) {
+    // Excel's 255-character maximum can include fractional padding in defaultColWidth.
+    if (value !== undefined && (!Number.isFinite(value) || value <= 0 || value >= 256)) {
+      throw new ValidationError('defaultColumnWidth must be greater than 0 and less than 256.');
+    }
+    this._defaultColumnWidth = value;
+  }
+
+  get defaultRowHeight(): number {
+    return this._defaultRowHeight;
+  }
+
+  set defaultRowHeight(value: number) {
+    if (!Number.isFinite(value) || value < 0 || value > 409.5) {
+      throw new ValidationError('defaultRowHeight must be a number from 0 to 409.5 points.');
+    }
+    this._defaultRowHeight = value;
+  }
+
+  get zoomScale(): number {
+    return this._zoomScale;
+  }
+
+  set zoomScale(value: number) {
+    if (!Number.isInteger(value) || value < 10 || value > 400) {
+      throw new ValidationError('zoomScale must be an integer from 10 to 400.');
+    }
+    this._zoomScale = value;
+  }
+
+  get showGridLines(): boolean {
+    return this._showGridLines;
+  }
+
+  set showGridLines(value: boolean) {
+    if (typeof value !== 'boolean') throw new ValidationError('showGridLines must be a boolean.');
+    this._showGridLines = value;
+  }
+
+  get tabColor(): Readonly<WorksheetTabColor> | null {
+    return this._tabColor;
+  }
+
+  set tabColor(value: WorksheetTabColor | null) {
+    if (value === null) {
+      this._tabColor = null;
+      return;
+    }
+    if (typeof value !== 'object' || Array.isArray(value)) throw new ValidationError('Invalid worksheet tab color.');
+    const color = { ...value };
+    const { argb, theme, indexed, auto, tint } = color;
+    if ([argb, theme, indexed, auto].filter(source => source !== undefined).length !== 1 ||
+        (argb !== undefined && (typeof argb !== 'string' || !/^[0-9a-f]{8}$/i.test(argb))) ||
+        (theme !== undefined && (!Number.isInteger(theme) || theme < 0 || theme > 11)) ||
+        (indexed !== undefined && (!Number.isInteger(indexed) || indexed < 0 || indexed > 65)) ||
+        (auto !== undefined && auto !== true) ||
+        (tint !== undefined && (!Number.isFinite(tint) || tint < -1 || tint > 1))) {
+      throw new ValidationError('Invalid worksheet tab color. Specify one color source and an optional tint from -1 to 1.');
+    }
+    this._tabColor = Object.freeze(color);
   }
 
   get columnCount(): number {
@@ -282,13 +361,13 @@ export class Worksheet {
 
     definitions.forEach((definition, index) => {
       const columnNumber = index + 1;
-      const column = new Column(columnNumber);
+      const column = new Column(columnNumber, () => this.defaultColumnWidth);
       if (definition.key) {
         if (this.columnKeys.has(definition.key)) throw new ValidationError(`Duplicate column key: ${definition.key}.`);
         column.key = definition.key;
         this.columnKeys.set(definition.key, columnNumber);
       }
-      column.width = definition.width ?? column.width;
+      if (definition.width !== undefined) column.width = definition.width;
       column.hidden = definition.hidden ?? false;
       column.style = { ...definition.style };
       this._columns.set(columnNumber, column);
@@ -323,7 +402,7 @@ export class Worksheet {
     }
     let result = this._columns.get(columnNumber);
     if (!result) {
-      result = new Column(columnNumber);
+      result = new Column(columnNumber, () => this.defaultColumnWidth);
       this._columns.set(columnNumber, result);
     }
     return result;
@@ -360,12 +439,15 @@ export class Worksheet {
   }
 
   cloneTo(workbook: Workbook, id: number): Worksheet {
-    const clone = new Worksheet(workbook, id, this.name, { state: this.state, defaultRowHeight: this.defaultRowHeight });
+    const clone = new Worksheet(workbook, id, this.name, { state: this.state, tabColor: this.tabColor, defaultRowHeight: this.defaultRowHeight });
     clone.autoFilter = this.autoFilter ? { from: { ...this.autoFilter.from }, to: { ...this.autoFilter.to } } : null;
     clone.mergedCells = [...this.mergedCells];
     clone.tables.push(...this.tables.map(table => ({ ...table, columns: table.columns.map(column => ({ ...column })), ...(table.style ? { style: { ...table.style } } : {}) })));
     clone.conditionalFormatting.push(...this.conditionalFormatting.map(rule => ({ ...rule, formula: [...(typeof rule.formula === 'string' ? [rule.formula] : rule.formula)], style: structuredClone(rule.style) })));
     clone.images.push(...this.images.map(image => ({ ...image, data: image.data.slice() })));
+    clone.defaultColumnWidth = this.defaultColumnWidth;
+    clone.zoomScale = this.zoomScale;
+    clone.showGridLines = this.showGridLines;
     clone.freezePanes = this.freezePanes ? { ...this.freezePanes } : null;
     clone.protection = this.protection ? { ...this.protection } : null;
     clone.dataValidations = this.dataValidations.map(item => ({
@@ -375,9 +457,9 @@ export class Worksheet {
 
     for (const [rowNumber, style] of this.rowStyles) clone.rowStyles.set(rowNumber, cloneStyle(style));
     for (const [columnNumber, column] of this._columns) {
-      const clonedColumn = new Column(columnNumber);
+      const clonedColumn = new Column(columnNumber, () => clone.defaultColumnWidth);
       if (column.key) clonedColumn.key = column.key;
-      clonedColumn.width = column.width;
+      if (column.hasCustomWidth) clonedColumn.width = column.width;
       clonedColumn.hidden = column.hidden;
       clonedColumn.style = cloneStyle(column.style);
       clone._columns.set(columnNumber, clonedColumn);
